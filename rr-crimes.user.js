@@ -404,6 +404,29 @@
 	// ---- recipes ----
 	// Recipe data from Torn Arsonist's Ledger by Yukio [906148], MIT licence.
 	// Copied from Ledger 1.2.19 (scenarios version d447cbe1eb87); refreshed daily from the Ledger's public file.
+	/*
+	MIT License
+
+	Copyright (c) Yukio [906148] — Torn Arsonist's Ledger (https://greasyfork.org/en/scripts/580005)
+
+	Permission is hereby granted, free of charge, to any person obtaining a copy
+	of this software and associated documentation files (the "Software"), to deal
+	in the Software without restriction, including without limitation the rights
+	to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+	copies of the Software, and to permit persons to whom the Software is
+	furnished to do so, subject to the following conditions:
+
+	The above copyright notice and this permission notice shall be included in all
+	copies or substantial portions of the Software.
+
+	THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+	IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+	FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+	AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+	LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+	OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+	SOFTWARE.
+	*/
 	const SCENARIOS_VERSION = "d447cbe1eb87";
   var RESOURCE = {
     // Liquids
@@ -3037,6 +3060,7 @@
 				const skip = (why) => left.push({ target: t, why });
 				const act = (rank, ppn, a) => rows.push({ rank, ppn, index, action: { target: t, resourceId: null, item: null, sub: "", step: null, retry: false, ...a } });
 				if (/too much damage/i.test(t.label)) return skip("Failed: too much damage. Abandon it yourself.");
+				if (state.stuck[t.key]) return skip(state.stuck[t.key]);
 				const recipe = Recipes.byName.get(t.scenario.toLowerCase());
 				if (!recipe) return skip("No recipe in the Ledger.");
 				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
@@ -3044,11 +3068,12 @@
 				if (ppn <= 0) return skip("Ledger says this loses money.");
 				const steps = Arson.recipeSteps(recipe);
 				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
-				if (state.outOf[t.key]) return skip("Out of " + state.outOf[t.key]);
 				if (t.title === "Collect" && !t.disabled) return act(0, ppn, { kind: "collect", verb: "Collect", title: "Collect", nerve: 2 });
 				if (t.title === "Collect") return void burning.push(t); // fire out, Torn not ready to pay: wait
 				if (t.title === "Inquire") return act(2, ppn, { kind: "inquire", verb: "Inquire", title: "Inquire", nerve: 0 });
 				if ((t.title === "Stoke" || t.title === "Dampen") && state.progress[t.key] === undefined) return void burning.push(t);
+				// Out of an item holds back only the recipe step; the target can still be collected.
+				if (state.outOf[t.key]) return skip("Out of " + state.outOf[t.key]);
 				let done = state.progress[t.key] ?? 0;
 				// The page beats the count: Ignite live means at least the ignite step; a lit fire (Stoke/Dampen) means ignition happened, never more.
 				const ignite = steps.findIndex((s) => s.kind === "ignite");
@@ -3074,8 +3099,10 @@
 
 	// ---- runner ----
 	// Saved per target: progress = recipe steps done, failed = the step whose last try failed (it is retried).
-	// outOf lives only in this page, so a member who restocks gets the target back on the next load.
-	const outOf = {};
+	// The rest lives only in this page, so a reload starts them afresh: outOf (a member who restocks gets the target
+	// back), stuck (left for the member after the page twice did not match), misses (mismatches in a row per key and
+	// step), late (a timed-out press's snapshot, per key and step) and dirty (keys whose last write did not stick).
+	const outOf = {}, stuck = {}, misses = {}, late = {}, dirty = new Set();
 	function readCounts() {
 		let saved = null;
 		try { saved = JSON.parse(storeGet(PROGRESS_STORAGE)); } catch (e) {}
@@ -3086,15 +3113,49 @@
 	let counts = null;
 	function loadState() {
 		counts = counts || readCounts();
-		return { progress: counts.progress, failed: counts.failed, outOf };
+		return { progress: counts.progress, failed: counts.failed, outOf, stuck };
 	}
-	// Writes one target's counts on top of what is stored now, so another tab's targets are kept.
+	// Writes this key's counts (and those of any key whose last write did not stick) on top of what is stored now, so
+	// another tab's targets are kept, then reads it back to learn whether the write stuck.
 	function saveCounts(key) {
-		const stored = readCounts();
-		for (const part of ["progress", "failed"]) {
-			if (key in counts[part]) stored[part][key] = counts[part][key]; else delete stored[part][key];
+		const stored = readCounts(), keys = new Set([key, ...dirty]);
+		for (const k of keys) {
+			for (const part of ["progress", "failed"]) {
+				if (k in counts[part]) stored[part][k] = counts[part][k]; else delete stored[part][k];
+			}
 		}
-		storeSet(PROGRESS_STORAGE, JSON.stringify(stored));
+		const json = JSON.stringify(stored);
+		storeSet(PROGRESS_STORAGE, json);
+		const kept = storeGet(PROGRESS_STORAGE) === json;
+		for (const k of keys) { if (kept) dirty.delete(k); else dirty.add(k); }
+	}
+	// Takes the stored counts of one key (or all) into this page, since another tab may have moved a target on.
+	// A dirty key keeps this page's counts: they are newer than storage. Returns whether anything changed.
+	function adoptCounts(only) {
+		const stored = readCounts(), st = loadState();
+		let changed = false;
+		for (const part of ["progress", "failed"]) {
+			for (const k of new Set([...Object.keys(stored[part]), ...Object.keys(st[part])])) {
+				if ((only !== undefined && k !== only) || dirty.has(k) || stored[part][k] === st[part][k]) continue;
+				changed = true;
+				delete late[k]; // a timed-out press's answer no longer fits the adopted count
+				if (k in stored[part]) st[part][k] = stored[part][k]; else delete st[part][k];
+			}
+		}
+		return changed;
+	}
+	// Counts Torn's answer to a: a success moves the target on, a fail marks the step for a retry (Tom: always retried).
+	function settle(a, result) {
+		const st = loadState(), key = a.target.key;
+		if (result === "success") {
+			delete st.failed[key];
+			delete stuck[key];
+			// A collected key starts fresh, so a later target with the same building and scenario does too.
+			if (a.kind === "collect") delete st.progress[key];
+			else if (a.kind === "inquire") st.progress[key] = 0;
+			else st.progress[key] = a.step + 1;
+		} else st.failed[key] = a.step;
+		saveCounts(key);
 	}
 	function readLog() {
 		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
@@ -3112,49 +3173,69 @@
 		});
 	}
 
+	// The crime whose page this is: the first in CRIMES whose detect() finds its root.
+	const activeCrime = () => CRIMES.find((c) => c.detect()) || null;
 	// The row that now carries this target, found by key each time, since Torn may rebuild rows.
-	const findRow = (key) => Arson.readTargets(document).find((x) => x.key === key)?.row || null;
+	const findRow = (key) => activeCrime()?.readTargets(document).find((x) => x.key === key)?.row || null;
 	const outcomes = (row) => qa(row, `${sel("outcomeWrapper")} .outcome-content`);
 	const sig = (o) => (o ? o.className + "|" + o.textContent : "");
+	const WIN = "crimes-outcome-success";
 	// What a row shows before the press. Torn keeps only the last two outcomes, so a count alone can stay flat.
 	const snapshot = (row) => {
-		const list = outcomes(row);
-		return { row, nodes: new Set(list), count: list.length, newest: sig(list[list.length - 1]), label: q(row, ".commit-button")?.getAttribute("aria-label") };
+		const list = outcomes(row), last = list[list.length - 1];
+		return { row, nodes: new Set(list), count: list.length, last, newest: sig(last), label: q(row, ".commit-button")?.getAttribute("aria-label"), at: monoNow() };
 	};
+	// The result class (crimes-outcome-*) of the outcome Torn added after `before` was taken, or "" while there is none.
+	// The same row that still holds one of its old outcome elements: an element it did not have is the answer, or its
+	// own newest changing in place. A new row, or one whose old elements were all redrawn, re-draws old outcomes as new
+	// elements, so there only more outcomes, or a changed newest with none dropped, counts. A removed newest is no answer.
+	function answerIn(row, before) {
+		const list = outcomes(row), newest = list[list.length - 1], changed = !!newest && sig(newest) !== before.newest;
+		const same = row === before.row && (!before.count || list.some((o) => before.nodes.has(o)));
+		const fresh = same ? list.filter((o) => !before.nodes.has(o)).pop() || (changed && newest === before.last && newest) :
+			(list.length > before.count || (changed && list.length >= before.count)) && newest;
+		// Torn may draw an outcome before giving it its result class: until then there is no answer yet.
+		return (fresh && [...fresh.classList].find((c) => c.startsWith("crimes-outcome-"))) || "";
+	}
 
 	// Torn's answer to a press: success, fail or noanswer, read from whichever row carries the target's key.
-	// Re-checked after every change on the page; the timers only end the wait.
-	function awaitAnswer(a, before) {
+	// Re-checked after every change on the page; the timers only end the wait. Notes how it ended in info for the log.
+	function awaitAnswer(a, before, info) {
 		return new Promise((resolve) => {
 			let done = false, grace = null;
-			const finish = (v) => {
+			const finish = (v, ended, outcome) => {
 				if (done) return;
 				done = true;
 				watch.disconnect(); clearTimeout(limit); clearTimeout(grace);
+				Object.assign(info, { ended, outcome, ms: Math.round(monoNow() - before.at) });
 				resolve(v);
 			};
 			const check = () => {
 				const row = findRow(a.target.key);
 				// A collected target leaves the list; any other may only be re-rendering, so keep waiting.
-				if (!row) { if (a.kind === "collect") finish("success"); return; }
-				const list = outcomes(row), newest = list[list.length - 1], changed = !!newest && sig(newest) !== before.newest;
-				// The same row: any outcome element it did not have is the answer. A rebuilt row re-draws its old
-				// outcomes as new elements, so there only more outcomes or a different newest one counts.
-				const fresh = row === before.row ? list.filter((o) => !before.nodes.has(o)).pop() || (changed && newest) :
-					(list.length > before.count || changed) && newest;
-				if (fresh) return finish(fresh.classList.contains("crimes-outcome-success") ? "success" : "fail");
-				// Only the button changed: the outcome gets 1.5 s more. Then Inquire and Collect count as done, and a
-				// recipe step stays uncounted, so the next click offers it again.
-				if (!grace && q(row, ".commit-button")?.getAttribute("aria-label") !== before.label) {
-					grace = setTimeout(() => finish(a.kind === "inquire" || a.kind === "collect" ? "success" : "noanswer"), 1500);
+				if (!row) { if (a.kind === "collect") finish("success", "row-gone"); return; }
+				const outcome = answerIn(row, before);
+				if (outcome) return finish(outcome === WIN ? "success" : "fail", "outcome", outcome);
+				// Inquire and Collect may answer with only a new button: 1.5 s more for an outcome, then they count as
+				// done. A recipe step waits for its outcome up to the limit, so a slow answer is still counted.
+				if (!grace && (a.kind === "inquire" || a.kind === "collect") && q(row, ".commit-button")?.getAttribute("aria-label") !== before.label) {
+					grace = setTimeout(() => finish("success", "label"), 1500);
 				}
 			};
-			// The whole body, not only .arson-root, so a root Torn swaps out mid-wait is still seen.
+			// The whole body, not only .arson-root, so a root Torn swaps out mid-wait is still seen; class too, for a
+			// result class given after the outcome is drawn.
 			const watch = new MutationObserver(() => safe("answer", check));
-			watch.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
-			const limit = setTimeout(() => finish("noanswer"), 10000);
+			watch.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "class"] });
+			const limit = setTimeout(() => finish("noanswer", "timeout"), 10000);
 			safe("answer", check);
 		});
+	}
+	// After counts from another tab are taken in: the same target's action now, if it still presses what the button
+	// promised (same kind and item); otherwise null and nothing is pressed.
+	function replan(a) {
+		const crime = activeCrime(), p = crime && crime.plan(crime.readTargets(document), loadState(), order());
+		const now = p && [...p.queue, ...p.parked].find((x) => x.target.key === a.target.key);
+		return now && now.kind === a.kind && now.item === a.item ? now : null;
 	}
 
 	// What the last-result line says after each result, and its colour (ok, warn, bad).
@@ -3162,9 +3243,11 @@
 		success: ["ok", (a) => `Done: ${a.verb} · ${a.target.building}`],
 		fail: ["warn", (a) => `Failed: ${a.verb} · ${a.target.building}. Click to retry`],
 		busy: ["warn", () => "Still waiting for Torn's answer"],
-		mismatch: ["warn", () => "Page changed, click again"],
+		mismatch: ["warn", (a, i) => `Page changed — Torn shows '${i.label}'. Click again`],
 		out: ["warn", (a) => `Out of ${a.item}: left for you`],
 		noanswer: ["warn", () => "No answer from Torn, click again"],
+		late: ["ok", (a, i) => i.outcome === WIN ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
+		moved: ["warn", () => "Another tab moved this target on. Click again"],
 		skipped: ["warn", () => "Target gone, click again"],
 		error: ["bad", () => "Something went wrong — see Copy log"],
 	};
@@ -3177,22 +3260,50 @@
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
 			Panel.say("Working…");
+			const info = {};
 			let result;
-			try { result = await this.run(a); } catch (e) { console.warn("[RR Crimes] click:", e); result = "error"; }
+			try {
+				// Another tab may have moved this target on: take its counts, and go ahead only if the press is still the promised one.
+				const now = adoptCounts(a.target.key) ? replan(a) : a;
+				if (now) { a = now; result = await this.run(a, info); } else result = "moved";
+			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; }
-			return this.record(a, result);
+			return this.record(a, result, info);
 		},
-		record(a, result) {
-			const list = readLog();
-			list.push({ at: new Date().toISOString(), key: a.target.key, verb: a.verb, result });
+		record(a, result, info = {}) {
+			// Only these fields reach the log (and Copy log): never the key or the session token.
+			const list = readLog(), { error, seen, picker, outcome, ended, ms } = info;
+			list.push({ at: new Date().toISOString(), key: a.target.key, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
 			storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
 			const [tone, said] = SAID[result];
-			Panel.say(said(a), tone);
+			Panel.say(said(a, info), result === "late" && outcome !== WIN ? "warn" : tone);
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
-		async run(a) {
+		async run(a, info) {
 			const t = a.target, live = () => findRow(t.key);
 			if (!Gate.pass() || !live()) return "skipped";
+			// A press that timed out on this step may have been answered since: count that answer and press nothing.
+			const prior = late[t.key];
+			if (prior && prior.step !== a.step) delete late[t.key];
+			else if (prior) {
+				const outcome = answerIn(live(), prior.before);
+				if (outcome) {
+					delete late[t.key];
+					Object.assign(info, { ended: "late", outcome, ms: Math.round(monoNow() - prior.before.at) });
+					settle(a, outcome === WIN ? "success" : "fail");
+					return "late";
+				}
+			}
+			// Notes what Torn shows; the second mismatch in a row on this key and step leaves the target to the member.
+			const miss = () => {
+				const r = live(), b = r && q(r, ".commit-button");
+				info.label = b?.getAttribute("aria-label") || "nothing";
+				info.seen = `${text(b && q(b, sel("title")))} / ${info.label}`;
+				const m = misses[t.key];
+				misses[t.key] = { step: a.step, n: m && m.step === a.step ? m.n + 1 : 1 };
+				if (misses[t.key].n >= 2) stuck[t.key] = `Page didn't match (Torn shows '${info.seen}')`;
+				return "mismatch";
+			};
 			live().scrollIntoView({ block: "center" });
 			if (a.item && slotItem(live()) !== a.item) {
 				q(live(), sel("itemButton"))?.click();
@@ -3200,9 +3311,10 @@
 					const label = b.getAttribute("aria-label") || "";
 					return label === a.item || label.startsWith(a.item + " ");
 				}), 1500);
-				if (!pick) return "mismatch";
-				if (/\b0 owned/.test(pick.getAttribute("aria-label"))) { outOf[t.key] = a.item; return "out"; }
-				if (pick.getAttribute("aria-disabled") === "true") return "mismatch";
+				info.picker = pick ? pick.getAttribute("aria-label") : "none";
+				if (!pick) return miss();
+				if (/\b0 owned/.test(info.picker)) { outOf[t.key] = a.item; return "out"; }
+				if (pick.getAttribute("aria-disabled") === "true") return miss();
 				pick.click(); // choosing an item is on-screen only, not a game action
 			}
 			const ready = (r) => {
@@ -3211,20 +3323,19 @@
 			};
 			const row = await waitFor(() => { const r = live(); return ready(r) && r; }, 1500);
 			// Checked again with no wait before the press, so the press goes to exactly what was checked.
-			if (!row || live() !== row || !ready(row)) return "mismatch";
+			if (!row || live() !== row || !ready(row)) return miss();
 			const before = snapshot(row);
+			// This press replaces any earlier one on the key: its late answer and mismatch run are no longer looked for.
+			delete late[t.key];
+			delete misses[t.key];
 			q(row, ".commit-button").click(); // the click's one game action
-			const result = await awaitAnswer(a, before);
-			if (result === "noanswer") return result;
-			const st = loadState();
-			if (result === "success") {
-				delete st.failed[t.key];
-				// A collected key starts fresh, so a later target with the same building and scenario does too.
-				if (a.kind === "collect") delete st.progress[t.key];
-				else if (a.kind === "inquire") st.progress[t.key] = 0;
-				else st.progress[t.key] = a.step + 1;
-			} else st.failed[t.key] = a.step; // Tom: a failed step is always retried
-			saveCounts(t.key);
+			const result = await awaitAnswer(a, before, info);
+			if (result === "noanswer") {
+				// Kept so the next click on this step can count an answer that came after the limit (recipe steps only).
+				if (a.step !== null) late[t.key] = { step: a.step, before };
+				return result;
+			}
+			settle(a, result);
 			return result;
 		},
 	};
@@ -3340,7 +3451,9 @@
 				`<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></div>`;
 		},
 		body(a) {
-			const p = this.plan, li = (cls, mark, html) => `<li class="${cls}"><span class="rrc-k">${mark}</span>${html}</li>`;
+			const p = this.plan, li = (cls, mark, html) => `<li class="${cls}"><span class="rrc-k">${mark}</span>${html}</li>`, st = loadState();
+			const reset = (t, label = "Reset") => `<button type="button" class="rrc-link rrc-reset" data-key="${esc(t.key)}" data-name="${esc(t.building)}" aria-label="Reset ${esc(t.building)}">${esc(label)}</button>`;
+			const resetIfCounted = (t) => (t.key in st.progress || t.key in st.failed ? reset(t) : "");
 			let h = a ? `<button type="button" class="rrc-go"><span class="rrc-n">${a.nerve} nerve</span><span class="rrc-v">${esc(a.verb)}</span><span class="rrc-w">${esc(where(a))}</span></button>` :
 				`<button type="button" class="rrc-go rrc-idle"><span class="rrc-v">Waiting</span><span class="rrc-w">Nothing to click right now</span></button>`;
 			h += `<div class="rrc-bar"><span class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</span><button type="button" class="rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide details" : "Details"}</button></div><div class="rrc-more">`;
@@ -3360,11 +3473,11 @@
 			h += `<h4>Up next</h4><ol>${p.queue.slice(1, 5).map((x) => li("", "·", `<span>${esc(x.verb)} · ${esc(x.target.building)}</span>`)).join("") || li("", "·", "<span>Nothing</span>")}</ol>`;
 			if (p.parked.length || p.burning.length) {
 				h += `<h4>Burning</h4><ul class="rrc-burning">${p.parked.map((x, i) => li("", '<span class="rrc-fire">•</span>',
-					`<span class="rrc-grow"><b>${esc(x.target.building)}</b> · ${esc(x.verb)}${x.sub ? ` (${esc(x.sub)})` : ""}</span><button type="button" class="rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>`)).join("")}${
-					p.burning.map((t) => li("", '<span class="rrc-fire">•</span>', `<span>${esc(t.building)} · ${esc(t.scenario)}</span>`)).join("")}</ul>`;
+					`<span class="rrc-grow"><b>${esc(x.target.building)}</b> · ${esc(x.verb)}${x.sub ? ` (${esc(x.sub)})` : ""}</span><button type="button" class="rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>${resetIfCounted(x.target)}`)).join("")}${
+					p.burning.map((t) => li("", '<span class="rrc-fire">•</span>', `<span class="rrc-grow">${esc(t.building)} · ${esc(t.scenario)}</span>${resetIfCounted(t)}`)).join("")}</ul>`;
 			}
 			h += `<h4>Left for you (${p.left.length})</h4><ul class="rrc-left">${p.left.map((x) => li("", "–", `<span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>`)).join("")}</ul>`;
-			h += `<div class="rrc-foot">${a && a.kind !== "collect" && a.kind !== "inquire" ? `<button type="button" class="rrc-link rrc-reset">Reset ${esc(a.target.building)}</button>` : ""}<button type="button" class="rrc-link rrc-copy">Copy log</button></div></div>`;
+			h += `<div class="rrc-foot">${a && a.kind !== "collect" && a.kind !== "inquire" ? reset(a.target, "Reset " + a.target.building) : ""}<button type="button" class="rrc-link rrc-copy">Copy log</button></div></div>`;
 			return h;
 		},
 		signin() {
@@ -3379,7 +3492,11 @@
 			if (!validApiKey(value)) { this.note = "Keys are 16 or 50 letters and numbers."; return this.refresh(); }
 			this.note = "Saving…";
 			this.refresh();
-			try { await applyApiKey(value); this.note = ""; } catch (e) { this.note = "Could not save the key: protected storage unavailable."; }
+			try { await applyApiKey(value); this.note = ""; } catch (e) {
+				const m = String(e?.message);
+				this.note = "Could not save the key: " + (/^Invalid/.test(m) ? "it is not a valid Torn API key." : /in progress/.test(m) ? "a key change is already in progress." :
+					/verified/.test(m) ? "the save could not be verified." : "protected storage unavailable.");
+			}
 			this.refresh();
 		},
 		onClick(e) {
@@ -3389,13 +3506,14 @@
 			if (b.matches(".rrc-go")) { if (p?.queue[0]) void Runner.click(p.queue[0]); }
 			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) void Runner.click(a); }
 			else if (b.matches(".rrc-reset")) {
-				const a = p?.queue[0];
-				if (!a || Runner.busy) return; // a press still waiting would write its own count over the reset
+				const key = b.dataset.key;
+				if (!key || Runner.busy) return; // a press still waiting would write its own count over the reset
 				const st = loadState();
-				delete st.progress[a.target.key];
-				delete st.failed[a.target.key];
-				saveCounts(a.target.key);
-				this.say(`Reset: ${a.target.building} starts its recipe again`);
+				delete st.progress[key];
+				delete st.failed[key];
+				delete late[key]; // an old press's answer must not count for the restarted recipe
+				saveCounts(key);
+				this.say(`Reset: ${b.dataset.name} starts its recipe again`);
 			} else if (b.matches(".rrc-copy")) {
 				Promise.resolve().then(() => navigator.clipboard.writeText(readLog().map((x) => JSON.stringify(x)).join("\n")))
 					.then(() => this.say("Log copied", "ok"), () => this.say("Could not copy the log", "warn"));
@@ -3417,6 +3535,8 @@
 			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target))) later(); })
 				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
 			window.addEventListener("resize", later);
+			// Back on this tab: another tab may have moved targets on meanwhile.
+			document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { adoptCounts(); Panel.refresh(); } });
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
 			void Recipes.load().then(() => Panel.refresh());
