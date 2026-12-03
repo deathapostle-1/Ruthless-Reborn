@@ -2979,22 +2979,26 @@
 	// shortcut: evidence's real button title is unconfirmed; check it in Tom's run and adjust.
 	const STEP_TITLE = { evidence: "Place", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen" };
 	const text = (e) => (e && e.textContent || "").trim();
+	// The item a target's slot holds ("Gasoline selected" → "Gasoline"), or null.
+	const slotItem = (root) => {
+		const label = q(root, sel("itemButton"))?.getAttribute("aria-label") || "";
+		return !label || label === "Select item" ? null : label.replace(/ selected$/, "");
+	};
 
 	const Arson = {
-		detect() { return !!document.querySelector(".arson-root"); },
+		detect() { return document.querySelector(".arson-root"); },
 
 		readTargets(root) {
 			return qa(root, ".crime-option-sections").map((card) => {
 				const scenarioEl = q(card, sel("scenario"));
 				const commit = q(card, ".commit-button");
 				const label = commit?.getAttribute("aria-label") || "";
-				const itemLabel = q(card, sel("itemButton"))?.getAttribute("aria-label") || "";
 				const scenario = text(scenarioEl), building = text(scenarioEl?.previousElementSibling);
 				return {
 					key: building + "|" + scenario, el: card, row: card.closest(".virtual-item") || card,
 					building, scenario, title: text(commit && q(commit, sel("title"))), label,
 					disabled: commit?.getAttribute("aria-disabled") === "true",
-					selected: !itemLabel || itemLabel === "Select item" ? null : itemLabel.replace(/ selected$/, ""),
+					selected: slotItem(card),
 				};
 			});
 		},
@@ -3065,14 +3069,303 @@
 			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left };
 		},
 	};
-	// The crimes this script can drive; Boot uses the first whose detect() is true.
+	// The crimes this script can drive; the panel uses the first whose detect() returns its page root.
 	const CRIMES = [Arson];
 
 	// ---- runner ----
-	const Runner = {};
+	// Saved per target: progress = recipe steps done, failed = the step whose last try failed (it is retried).
+	// outOf lives only in this page, so a member who restocks gets the target back on the next load.
+	const outOf = {};
+	function loadState() {
+		let saved = null;
+		try { saved = JSON.parse(storeGet(PROGRESS_STORAGE)); } catch (e) {}
+		return { progress: { ...saved?.progress }, failed: { ...saved?.failed }, outOf };
+	}
+	const saveState = (st) => storeSet(PROGRESS_STORAGE, JSON.stringify({ progress: st.progress, failed: st.failed }));
+	function readLog() {
+		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
+	}
+
+	// Checks fn every 50 ms until it returns something truthy or ms pass. It only waits; it never presses.
+	function waitFor(fn, ms) {
+		const end = monoNow() + ms;
+		return new Promise((resolve) => {
+			const tick = () => {
+				const v = safe("wait", fn, null);
+				if (v || monoNow() >= end) resolve(v || null); else setTimeout(tick, 50);
+			};
+			tick();
+		});
+	}
+
+	const SAID = {
+		success: (a) => `Done: ${a.verb} · ${a.target.building}`,
+		fail: (a) => `Failed: ${a.verb} · ${a.target.building}. Click to retry`,
+		busy: () => "Still waiting for Torn's answer",
+		mismatch: () => "Page changed, click again",
+		out: (a) => `Out of ${a.item}: left for you`,
+		noanswer: () => "No answer from Torn, click again",
+		skipped: () => "Target gone, click again",
+	};
+
+	const Runner = {
+		busy: false,
+		// One member click in, at most one game action out: the commit button is pressed once, and only
+		// after the row shows exactly the verb and item the panel promised.
+		async click(a) {
+			if (this.busy) return this.record(a, "busy");
+			this.busy = true;
+			Panel.last = "Working…";
+			Panel.refresh();
+			let result;
+			try { result = await this.run(a); } catch (e) { console.warn("[RR Crimes] click:", e); result = "noanswer"; }
+			finally { this.busy = false; }
+			return this.record(a, result);
+		},
+		record(a, result) {
+			const list = readLog();
+			list.push({ at: new Date().toISOString(), key: a.target.key, verb: a.verb, result });
+			storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
+			Panel.last = SAID[result](a);
+			Panel.refresh();
+			return result === "success" || result === "fail" ? "pressed" : result;
+		},
+		async run(a) {
+			const t = a.target, row = t.row;
+			if (!Gate.pass() || !row.isConnected) return "skipped";
+			row.scrollIntoView({ block: "center" });
+			if (a.item && slotItem(row) !== a.item) {
+				q(row, sel("itemButton"))?.click();
+				const pick = await waitFor(() => qa(document, `${sel("itemCellWrap")} button`).find((b) => {
+					const label = b.getAttribute("aria-label") || "";
+					return label === a.item || label.startsWith(a.item + " ");
+				}), 1500);
+				if (!pick) return "mismatch";
+				if (/\b0 owned/.test(pick.getAttribute("aria-label"))) { outOf[t.key] = a.item; return "out"; }
+				if (pick.getAttribute("aria-disabled") === "true") return "mismatch";
+				pick.click(); // choosing an item is on-screen only, not a game action
+			}
+			const commit = await waitFor(() => {
+				const b = q(row, ".commit-button");
+				return b && text(q(b, sel("title"))) === a.title && b.getAttribute("aria-disabled") !== "true" &&
+					(!a.item || slotItem(row) === a.item) && b;
+			}, 1500);
+			if (!commit) return "mismatch";
+			const before = new Set(qa(row, ".outcome-content")), label = commit.getAttribute("aria-label");
+			const outcome = () => qa(row, `${sel("outcomeWrapper")} .outcome-content`).find((o) => !before.has(o));
+			commit.click(); // the click's one game action
+			const end = monoNow() + 10000;
+			const answer = await waitFor(() => outcome() || (q(row, ".commit-button")?.getAttribute("aria-label") !== label && "label"), 10000);
+			// The button changed first: keep waiting for Torn's outcome, since only it says success or failure.
+			const o = answer === "label" ? await waitFor(outcome, Math.max(2000, end - monoNow())) : answer;
+			if (!o) return "noanswer";
+			const ok = o.classList.contains("crimes-outcome-success"), st = loadState();
+			if (ok) {
+				delete st.failed[t.key];
+				if (a.kind === "collect") delete st.progress[t.key];
+				else if (a.kind === "inquire") st.progress[t.key] = 0;
+				else st.progress[t.key] = a.step + 1;
+			} else st.failed[t.key] = a.step; // Tom: a failed step is always retried
+			saveState(st);
+			return ok ? "success" : "fail";
+		},
+	};
 
 	// ---- panel ----
-	const Panel = { refresh() {} };
+	let booted = false; // set by Boot; until then (and in the node suite) the panel stays out of the page
+	const CREST_FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&display=swap";
+	const SIDE_ROOM_PX = 360; // the side panel is 320 px plus margins; with less room beside the list it would cover it
+	const ORDERS = [["stage", "Collect → carry on → new"], ["profit", "Most profitable first"], ["list", "Top to bottom"]];
+	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
+	const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+	const where = (a) => `${a.target.building} · ${a.target.scenario}${a.sub ? " · " + a.sub : ""}`;
+	const P = "#rrc-panel";
+	const STYLE = `
+	${P}{position:fixed;z-index:99999;right:24px;top:96px;width:320px;max-height:calc(100vh - 120px);overflow:auto;box-sizing:border-box;font:12px/1.35 'Bricolage Grotesque',system-ui,'Segoe UI',sans-serif;color:#e8e6e1;background:#17191c;border:1px solid #33363a;border-radius:8px;box-shadow:0 8px 30px #0009;text-align:left}
+	${P} *{box-sizing:border-box}
+	${P} button,${P} select,${P} input{font:inherit;letter-spacing:normal;text-transform:none;line-height:1.35}
+	${P} .rrc-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #33363a;background:#1d2023}
+	${P} .rrc-hd b{color:#d4b56c;letter-spacing:.04em}
+	${P} .rrc-order{max-width:190px;padding:2px 4px;background:#24272b;color:#e8e6e1;border:1px solid #3a3d42;border-radius:4px}
+	${P} .rrc-go{display:block;width:calc(100% - 20px);margin:10px;padding:12px;border:2px solid #C9A95C;border-radius:8px;background:#2a2417;color:#fff;text-align:left;cursor:pointer}
+	${P} .rrc-go:hover{background:#3a321e}${P} .rrc-go:active{transform:translateY(1px)}
+	${P} .rrc-go:focus-visible,${P} .rrc-park:focus-visible{outline:2px solid #fff;outline-offset:2px}
+	${P} .rrc-go.rrc-idle{border-color:#63666c;background:#202326;cursor:default}
+	${P} .rrc-v{display:block;font-size:17px;font-weight:800}
+	${P} .rrc-w{display:block;margin-top:2px;color:#d4b56c}
+	${P} .rrc-n{float:right;margin-left:8px;font-size:11px;font-weight:700;color:#a8a59d}
+	${P} .rrc-bar{display:flex;align-items:center;gap:8px;margin:0 10px 8px}
+	${P} .rrc-last{flex:1;min-height:16px;font-weight:700;color:#4cc38a}
+	${P} .rrc-toggle,${P} .rrc-link{padding:4px 0;background:none;border:0;color:#d4b56c;text-decoration:underline;cursor:pointer}
+	${P} h4{margin:8px 10px 4px;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#a8a59d}
+	${P} ol,${P} ul{margin:0 10px 8px;padding:0;list-style:none}
+	${P} li{display:flex;align-items:center;gap:6px;margin:0;padding:3px 0;border-bottom:1px dashed #2a2d31}
+	${P} .rrc-k{width:14px;flex:none;text-align:center}
+	${P} li.rrc-done{color:#8d8a83}${P} li.rrc-done .rrc-k{color:#4cc38a}
+	${P} li.rrc-now{color:#fff;font-weight:700}${P} li.rrc-now .rrc-k{color:#d4b56c}
+	${P} .rrc-tag{margin-left:4px;padding:0 4px;border-radius:3px;font-size:10px;font-weight:400;background:#3a2a12;color:#f0913e}
+	${P} .rrc-fire{color:#f0913e}${P} .rrc-grow{flex:1}
+	${P} .rrc-park{flex:none;padding:3px 8px;border:1px solid #C9A95C;border-radius:4px;background:#2a2417;color:#fff;cursor:pointer}
+	${P} .rrc-left li{color:#a8a59d}${P} .rrc-left b{color:#e8e6e1}
+	${P} .rrc-foot{display:flex;gap:14px;margin:4px 10px 10px}
+	${P} .rrc-signin{padding:10px}
+	${P} .rrc-lbl{display:block;margin-bottom:6px;color:#d4b56c;font-weight:700}
+	${P} .rrc-keyrow{display:flex;gap:6px}
+	${P} .rrc-key{flex:1;min-width:0;padding:6px 8px;background:#24272b;color:#e8e6e1;border:1px solid #3a3d42;border-radius:4px}
+	${P} .rrc-save{padding:6px 12px;border:1px solid #C9A95C;border-radius:4px;background:#2a2417;color:#fff;cursor:pointer}
+	${P} .rrc-status{margin:6px 0 0;color:#a8a59d}
+	${P}:not(.rrc-compact) .rrc-toggle{display:none}
+	${P}.rrc-compact{top:auto;bottom:64px;right:8px;width:min(440px,calc(100vw - 16px));max-height:calc(100vh - 80px)}
+	${P}.rrc-compact:not(.rrc-open) .rrc-hd,${P}.rrc-compact:not(.rrc-open) .rrc-more{display:none}
+	${P}.rrc-compact .rrc-go{margin:8px 10px}
+	.rrc-aim{outline:3px solid #C9A95C !important;outline-offset:-3px}
+	`;
+
+	const Panel = {
+		box: null, plan: null, aim: null, html: "", last: "", note: "", open: false,
+		refresh() { if (booted) safe("panel", () => this.draw()); },
+		draw() {
+			let crime = null, root = null;
+			for (const c of CRIMES) if ((root = c.detect())) { crime = c; break; }
+			const pass = !!crime && Gate.pass();
+			this.plan = pass ? crime.plan(crime.readTargets(root), loadState(), order()) : null;
+			const a = this.plan?.queue[0] || null;
+			this.setAim(a?.target.row || null);
+			if (!crime) { this.box?.remove(); Object.assign(this, { box: null, html: "" }); return; }
+			const box = this.mount();
+			box.classList.toggle("rrc-compact", innerWidth - root.getBoundingClientRect().right < SIDE_ROOM_PX);
+			box.classList.toggle("rrc-open", this.open);
+			const html = this.header() + (pass ? this.body(a) : this.signin());
+			if (html === this.html) return; // unchanged: leave the DOM (and a half-typed key) alone
+			const typed = q(box, ".rrc-key")?.value, focused = document.activeElement?.matches?.(`${P} .rrc-go`);
+			box.innerHTML = this.html = html;
+			if (typed && q(box, ".rrc-key")) q(box, ".rrc-key").value = typed;
+			if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
+		},
+		setAim(row) {
+			if (row === this.aim && (!row || row.classList.contains("rrc-aim"))) return;
+			this.aim?.classList.remove("rrc-aim");
+			row?.classList.add("rrc-aim");
+			this.aim = row;
+		},
+		mount() {
+			if (!document.getElementById("rrc-style")) {
+				const style = el("style", "", STYLE);
+				style.id = "rrc-style";
+				document.head.appendChild(style);
+				const font = el("link");
+				Object.assign(font, { id: "rrc-font", rel: "stylesheet", href: CREST_FONT_URL });
+				document.head.appendChild(font);
+			}
+			if (!this.box?.isConnected) {
+				const box = el("div");
+				box.id = "rrc-panel";
+				box.addEventListener("click", (e) => this.onClick(e));
+				box.addEventListener("change", (e) => {
+					if (!e.target.matches(".rrc-order")) return;
+					storeSet(ORDER_STORAGE, e.target.value);
+					this.refresh();
+				});
+				box.addEventListener("keydown", (e) => {
+					if (e.repeat) return e.preventDefault(); // a held key repeats clicks: never more than one action per press
+					if (e.key === "Enter" && e.target.matches(".rrc-key")) void this.save();
+				});
+				document.body.appendChild(box);
+				Object.assign(this, { box, html: "" });
+			}
+			return this.box;
+		},
+		header() {
+			const o = order();
+			return `<div class="rrc-hd"><b>RR CRIMES</b><select class="rrc-order" aria-label="Order">${ORDERS.map(([v, label]) =>
+				`<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></div>`;
+		},
+		body(a) {
+			const p = this.plan, li = (cls, mark, html) => `<li class="${cls}"><span class="rrc-k">${mark}</span>${html}</li>`;
+			let h = a ? `<button type="button" class="rrc-go"><span class="rrc-n">${a.nerve} nerve</span><span class="rrc-v">${esc(a.verb)}</span><span class="rrc-w">${esc(where(a))}</span></button>` :
+				`<button type="button" class="rrc-go rrc-idle"><span class="rrc-v">Waiting</span><span class="rrc-w">Nothing to click right now</span></button>`;
+			h += `<div class="rrc-bar"><span class="rrc-last" role="status">${esc(this.last)}</span><button type="button" class="rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide details" : "Details"}</button></div><div class="rrc-more">`;
+			if (a) {
+				const recipe = Recipes.byName.get(a.target.scenario.toLowerCase());
+				const steps = recipe ? Arson.recipeSteps(recipe) : [];
+				const at = a.kind === "collect" ? steps.length : a.kind === "inquire" ? -1 : a.step;
+				h += `<h4>Recipe · ${esc(a.target.scenario)}</h4><ol class="rrc-recipe">`;
+				if (a.kind === "inquire") h += li("rrc-now", "▸", "<span>Inquire</span>");
+				steps.forEach((s, i) => {
+					const cls = i < at ? "rrc-done" : i === at ? "rrc-now" : "";
+					const tag = !s.park ? "" : `<span class="rrc-tag">${esc(s.kind === "stoke" ? "stoke " + recipe.actions.stokeTime : "you pick when")}</span>`;
+					h += li(cls, cls === "rrc-done" ? "✓" : cls ? "▸" : "·", `<span>${esc(`${STEP_VERB[s.kind]} ${s.item}${s.of > 1 ? ` (${s.n}/${s.of})` : ""}`)}${tag}</span>`);
+				});
+				h += li(a.kind === "collect" ? "rrc-now" : "", a.kind === "collect" ? "▸" : "·", "<span>Wait for the fire to go out, then Collect</span>") + "</ol>";
+			}
+			h += `<h4>Up next</h4><ol>${p.queue.slice(1, 5).map((x) => li("", "·", `<span>${esc(x.verb)} · ${esc(x.target.building)}</span>`)).join("") || li("", "·", "<span>Nothing</span>")}</ol>`;
+			if (p.parked.length || p.burning.length) {
+				h += `<h4>Burning</h4><ul class="rrc-burning">${p.parked.map((x, i) => li("", '<span class="rrc-fire">•</span>',
+					`<span class="rrc-grow"><b>${esc(x.target.building)}</b> · ${esc(x.verb)}${x.sub ? ` (${esc(x.sub)})` : ""}</span><button type="button" class="rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>`)).join("")}${
+					p.burning.map((t) => li("", '<span class="rrc-fire">•</span>', `<span>${esc(t.building)} · ${esc(t.scenario)}</span>`)).join("")}</ul>`;
+			}
+			h += `<h4>Left for you (${p.left.length})</h4><ul class="rrc-left">${p.left.map((x) => li("", "–", `<span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>`)).join("")}</ul>`;
+			h += `<div class="rrc-foot">${a && a.kind !== "collect" && a.kind !== "inquire" ? `<button type="button" class="rrc-link rrc-reset">Reset ${esc(a.target.building)}</button>` : ""}<button type="button" class="rrc-link rrc-copy">Copy log</button></div></div>`;
+			return h;
+		},
+		signin() {
+			const status = this.note || (!apiKeyLoaded ? "Loading…" :
+				!apiKey() ? "Ruthless Reborn members only. Paste your Torn API key (Public access) to sign in." :
+				Gate.state === "denied" ? "Access refused: this key is not a Ruthless Reborn member's." :
+				Gate.nextTryAt > nowMs() ? "Sign-in server unavailable. Trying again in a minute." : "Checking membership…");
+			return `<div class="rrc-signin"><label class="rrc-lbl" for="rrc-key">RR Crimes · Torn API key</label><div class="rrc-keyrow"><input type="password" id="rrc-key" class="rrc-key" autocomplete="off" spellcheck="false" placeholder="Public access key"><button type="button" class="rrc-save">Save</button></div><p class="rrc-status" role="status">${esc(status)}</p></div>`;
+		},
+		async save() {
+			const value = q(this.box, ".rrc-key")?.value.trim() || "";
+			if (!validApiKey(value)) { this.note = "Keys are 16 or 50 letters and numbers."; return this.refresh(); }
+			this.note = "Saving…";
+			this.refresh();
+			try { await applyApiKey(value); this.note = ""; } catch (e) { this.note = "Could not save the key: protected storage unavailable."; }
+			this.refresh();
+		},
+		onClick(e) {
+			const b = e.target.closest?.("button");
+			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the panel
+			const p = this.plan;
+			if (b.matches(".rrc-go")) { if (p?.queue[0]) void Runner.click(p.queue[0]); }
+			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) void Runner.click(a); }
+			else if (b.matches(".rrc-reset")) {
+				const a = p?.queue[0];
+				if (!a) return;
+				const st = loadState();
+				delete st.progress[a.target.key];
+				delete st.failed[a.target.key];
+				saveState(st);
+				this.last = `Reset: ${a.target.building} starts its recipe again`;
+				this.refresh();
+			} else if (b.matches(".rrc-copy")) {
+				Promise.resolve().then(() => navigator.clipboard.writeText(readLog().map((x) => JSON.stringify(x)).join("\n")))
+					.then(() => "Log copied", () => "Could not copy the log")
+					.then((said) => { this.last = said; this.refresh(); });
+			} else if (b.matches(".rrc-save")) void this.save();
+			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.refresh(); }
+		},
+	};
 
 	// ---- boot ----
+	safe("boot", () => {
+		if (window.__rrCrimes) return; // one copy per page (TornPDA can inject a script twice)
+		window.__rrCrimes = true;
+		const start = () => {
+			booted = true;
+			let timer = null;
+			const later = () => { if (!timer) timer = setTimeout(() => { timer = null; Panel.refresh(); }, 150); };
+			// Torn re-renders the list as it answers and the panel follows; the panel's own changes are
+			// ignored so it never feeds itself. The timer only redraws the panel.
+			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target))) later(); })
+				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
+			window.addEventListener("resize", later);
+			Panel.refresh();
+			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
+			void Recipes.load().then(() => Panel.refresh());
+		};
+		// Some script managers run scripts before the page has a <body>: start once it has one.
+		if (document.body && document.head) start();
+		else document.addEventListener("DOMContentLoaded", () => safe("boot", start), { once: true });
+	});
 })();
