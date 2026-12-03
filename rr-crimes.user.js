@@ -3098,6 +3098,41 @@
 		});
 	}
 
+	// The row that now carries this target, found by key each time, since Torn may rebuild rows.
+	const findRow = (key) => Arson.readTargets(document).find((x) => x.key === key)?.row || null;
+	const outcomes = (row) => qa(row, `${sel("outcomeWrapper")} .outcome-content`);
+
+	// Torn's answer to a press: success, fail or noanswer, read from whichever row carries the target's key.
+	// Re-checked after every change on the page; the timers only end the wait.
+	function awaitAnswer(a, count, label) {
+		return new Promise((resolve) => {
+			let done = false, grace = null;
+			const finish = (v) => {
+				if (done) return;
+				done = true;
+				watch.disconnect(); clearTimeout(limit); clearTimeout(grace);
+				resolve(v);
+			};
+			const check = () => {
+				const row = findRow(a.target.key);
+				// A collected target leaves the list; any other may only be re-rendering, so keep waiting.
+				if (!row) { if (a.kind === "collect") finish("success"); return; }
+				const list = outcomes(row);
+				if (list.length > count) return finish(list[list.length - 1].classList.contains("crimes-outcome-success") ? "success" : "fail");
+				// Only the button changed: the outcome gets 1.5 s more. Then Inquire and Collect count as done, and a
+				// recipe step stays uncounted, so the next click offers it again.
+				if (!grace && q(row, ".commit-button")?.getAttribute("aria-label") !== label) {
+					grace = setTimeout(() => finish(a.kind === "inquire" || a.kind === "collect" ? "success" : "noanswer"), 1500);
+				}
+			};
+			// The whole body, not only .arson-root, so a root Torn swaps out mid-wait is still seen.
+			const watch = new MutationObserver(() => safe("answer", check));
+			watch.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
+			const limit = setTimeout(() => finish("noanswer"), 10000);
+			safe("answer", check);
+		});
+	}
+
 	const SAID = {
 		success: (a) => `Done: ${a.verb} · ${a.target.building}`,
 		fail: (a) => `Failed: ${a.verb} · ${a.target.building}. Click to retry`,
@@ -3131,11 +3166,11 @@
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
 		async run(a) {
-			const t = a.target, row = t.row;
-			if (!Gate.pass() || !row.isConnected) return "skipped";
-			row.scrollIntoView({ block: "center" });
-			if (a.item && slotItem(row) !== a.item) {
-				q(row, sel("itemButton"))?.click();
+			const t = a.target, live = () => findRow(t.key);
+			if (!Gate.pass() || !live()) return "skipped";
+			live().scrollIntoView({ block: "center" });
+			if (a.item && slotItem(live()) !== a.item) {
+				q(live(), sel("itemButton"))?.click();
 				const pick = await waitFor(() => qa(document, `${sel("itemCellWrap")} button`).find((b) => {
 					const label = b.getAttribute("aria-label") || "";
 					return label === a.item || label.startsWith(a.item + " ");
@@ -3145,29 +3180,26 @@
 				if (pick.getAttribute("aria-disabled") === "true") return "mismatch";
 				pick.click(); // choosing an item is on-screen only, not a game action
 			}
-			const commit = await waitFor(() => {
-				const b = q(row, ".commit-button");
+			const row = await waitFor(() => {
+				const r = live(), b = r && q(r, ".commit-button");
 				return b && text(q(b, sel("title"))) === a.title && b.getAttribute("aria-disabled") !== "true" &&
-					(!a.item || slotItem(row) === a.item) && b;
+					(!a.item || slotItem(r) === a.item) && r;
 			}, 1500);
-			if (!commit) return "mismatch";
-			const before = new Set(qa(row, ".outcome-content")), label = commit.getAttribute("aria-label");
-			const outcome = () => qa(row, `${sel("outcomeWrapper")} .outcome-content`).find((o) => !before.has(o));
+			if (!row) return "mismatch";
+			const commit = q(row, ".commit-button"), count = outcomes(row).length, label = commit.getAttribute("aria-label");
 			commit.click(); // the click's one game action
-			const end = monoNow() + 10000;
-			const answer = await waitFor(() => outcome() || (q(row, ".commit-button")?.getAttribute("aria-label") !== label && "label"), 10000);
-			// The button changed first: keep waiting for Torn's outcome, since only it says success or failure.
-			const o = answer === "label" ? await waitFor(outcome, Math.max(2000, end - monoNow())) : answer;
-			if (!o) return "noanswer";
-			const ok = o.classList.contains("crimes-outcome-success"), st = loadState();
-			if (ok) {
+			const result = await awaitAnswer(a, count, label);
+			if (result === "noanswer") return result;
+			const st = loadState();
+			if (result === "success") {
 				delete st.failed[t.key];
+				// A collected key starts fresh, so a later target with the same building and scenario does too.
 				if (a.kind === "collect") delete st.progress[t.key];
 				else if (a.kind === "inquire") st.progress[t.key] = 0;
 				else st.progress[t.key] = a.step + 1;
 			} else st.failed[t.key] = a.step; // Tom: a failed step is always retried
 			saveState(st);
-			return ok ? "success" : "fail";
+			return result;
 		},
 	};
 
