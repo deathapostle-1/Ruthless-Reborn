@@ -3076,12 +3076,26 @@
 	// Saved per target: progress = recipe steps done, failed = the step whose last try failed (it is retried).
 	// outOf lives only in this page, so a member who restocks gets the target back on the next load.
 	const outOf = {};
-	function loadState() {
+	function readCounts() {
 		let saved = null;
 		try { saved = JSON.parse(storeGet(PROGRESS_STORAGE)); } catch (e) {}
-		return { progress: { ...saved?.progress }, failed: { ...saved?.failed }, outOf };
+		return { progress: { ...saved?.progress }, failed: { ...saved?.failed } };
 	}
-	const saveState = (st) => storeSet(PROGRESS_STORAGE, JSON.stringify({ progress: st.progress, failed: st.failed }));
+	// This page's copy is the one that counts: it changes before storage is written, so a write that
+	// fails cannot make the next click repeat a step.
+	let counts = null;
+	function loadState() {
+		counts = counts || readCounts();
+		return { progress: counts.progress, failed: counts.failed, outOf };
+	}
+	// Writes one target's counts on top of what is stored now, so another tab's targets are kept.
+	function saveCounts(key) {
+		const stored = readCounts();
+		for (const part of ["progress", "failed"]) {
+			if (key in counts[part]) stored[part][key] = counts[part][key]; else delete stored[part][key];
+		}
+		storeSet(PROGRESS_STORAGE, JSON.stringify(stored));
+	}
 	function readLog() {
 		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
 	}
@@ -3101,10 +3115,16 @@
 	// The row that now carries this target, found by key each time, since Torn may rebuild rows.
 	const findRow = (key) => Arson.readTargets(document).find((x) => x.key === key)?.row || null;
 	const outcomes = (row) => qa(row, `${sel("outcomeWrapper")} .outcome-content`);
+	const sig = (o) => (o ? o.className + "|" + o.textContent : "");
+	// What a row shows before the press. Torn keeps only the last two outcomes, so a count alone can stay flat.
+	const snapshot = (row) => {
+		const list = outcomes(row);
+		return { row, nodes: new Set(list), count: list.length, newest: sig(list[list.length - 1]), label: q(row, ".commit-button")?.getAttribute("aria-label") };
+	};
 
 	// Torn's answer to a press: success, fail or noanswer, read from whichever row carries the target's key.
 	// Re-checked after every change on the page; the timers only end the wait.
-	function awaitAnswer(a, count, label) {
+	function awaitAnswer(a, before) {
 		return new Promise((resolve) => {
 			let done = false, grace = null;
 			const finish = (v) => {
@@ -3117,11 +3137,15 @@
 				const row = findRow(a.target.key);
 				// A collected target leaves the list; any other may only be re-rendering, so keep waiting.
 				if (!row) { if (a.kind === "collect") finish("success"); return; }
-				const list = outcomes(row);
-				if (list.length > count) return finish(list[list.length - 1].classList.contains("crimes-outcome-success") ? "success" : "fail");
+				const list = outcomes(row), newest = list[list.length - 1], changed = !!newest && sig(newest) !== before.newest;
+				// The same row: any outcome element it did not have is the answer. A rebuilt row re-draws its old
+				// outcomes as new elements, so there only more outcomes or a different newest one counts.
+				const fresh = row === before.row ? list.filter((o) => !before.nodes.has(o)).pop() || (changed && newest) :
+					(list.length > before.count || changed) && newest;
+				if (fresh) return finish(fresh.classList.contains("crimes-outcome-success") ? "success" : "fail");
 				// Only the button changed: the outcome gets 1.5 s more. Then Inquire and Collect count as done, and a
 				// recipe step stays uncounted, so the next click offers it again.
-				if (!grace && q(row, ".commit-button")?.getAttribute("aria-label") !== label) {
+				if (!grace && q(row, ".commit-button")?.getAttribute("aria-label") !== before.label) {
 					grace = setTimeout(() => finish(a.kind === "inquire" || a.kind === "collect" ? "success" : "noanswer"), 1500);
 				}
 			};
@@ -3133,14 +3157,16 @@
 		});
 	}
 
+	// What the last-result line says after each result, and its colour (ok, warn, bad).
 	const SAID = {
-		success: (a) => `Done: ${a.verb} · ${a.target.building}`,
-		fail: (a) => `Failed: ${a.verb} · ${a.target.building}. Click to retry`,
-		busy: () => "Still waiting for Torn's answer",
-		mismatch: () => "Page changed, click again",
-		out: (a) => `Out of ${a.item}: left for you`,
-		noanswer: () => "No answer from Torn, click again",
-		skipped: () => "Target gone, click again",
+		success: ["ok", (a) => `Done: ${a.verb} · ${a.target.building}`],
+		fail: ["warn", (a) => `Failed: ${a.verb} · ${a.target.building}. Click to retry`],
+		busy: ["warn", () => "Still waiting for Torn's answer"],
+		mismatch: ["warn", () => "Page changed, click again"],
+		out: ["warn", (a) => `Out of ${a.item}: left for you`],
+		noanswer: ["warn", () => "No answer from Torn, click again"],
+		skipped: ["warn", () => "Target gone, click again"],
+		error: ["bad", () => "Something went wrong — see Copy log"],
 	};
 
 	const Runner = {
@@ -3150,10 +3176,9 @@
 		async click(a) {
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
-			Panel.last = "Working…";
-			Panel.refresh();
+			Panel.say("Working…");
 			let result;
-			try { result = await this.run(a); } catch (e) { console.warn("[RR Crimes] click:", e); result = "noanswer"; }
+			try { result = await this.run(a); } catch (e) { console.warn("[RR Crimes] click:", e); result = "error"; }
 			finally { this.busy = false; }
 			return this.record(a, result);
 		},
@@ -3161,8 +3186,8 @@
 			const list = readLog();
 			list.push({ at: new Date().toISOString(), key: a.target.key, verb: a.verb, result });
 			storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
-			Panel.last = SAID[result](a);
-			Panel.refresh();
+			const [tone, said] = SAID[result];
+			Panel.say(said(a), tone);
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
 		async run(a) {
@@ -3180,15 +3205,16 @@
 				if (pick.getAttribute("aria-disabled") === "true") return "mismatch";
 				pick.click(); // choosing an item is on-screen only, not a game action
 			}
-			const row = await waitFor(() => {
-				const r = live(), b = r && q(r, ".commit-button");
-				return b && text(q(b, sel("title"))) === a.title && b.getAttribute("aria-disabled") !== "true" &&
-					(!a.item || slotItem(r) === a.item) && r;
-			}, 1500);
-			if (!row) return "mismatch";
-			const commit = q(row, ".commit-button"), count = outcomes(row).length, label = commit.getAttribute("aria-label");
-			commit.click(); // the click's one game action
-			const result = await awaitAnswer(a, count, label);
+			const ready = (r) => {
+				const b = r && q(r, ".commit-button");
+				return !!b && text(q(b, sel("title"))) === a.title && b.getAttribute("aria-disabled") !== "true" && (!a.item || slotItem(r) === a.item);
+			};
+			const row = await waitFor(() => { const r = live(); return ready(r) && r; }, 1500);
+			// Checked again with no wait before the press, so the press goes to exactly what was checked.
+			if (!row || live() !== row || !ready(row)) return "mismatch";
+			const before = snapshot(row);
+			q(row, ".commit-button").click(); // the click's one game action
+			const result = await awaitAnswer(a, before);
 			if (result === "noanswer") return result;
 			const st = loadState();
 			if (result === "success") {
@@ -3198,7 +3224,7 @@
 				else if (a.kind === "inquire") st.progress[t.key] = 0;
 				else st.progress[t.key] = a.step + 1;
 			} else st.failed[t.key] = a.step; // Tom: a failed step is always retried
-			saveState(st);
+			saveCounts(t.key);
 			return result;
 		},
 	};
@@ -3213,7 +3239,7 @@
 	const where = (a) => `${a.target.building} · ${a.target.scenario}${a.sub ? " · " + a.sub : ""}`;
 	const P = "#rrc-panel";
 	const STYLE = `
-	${P}{position:fixed;z-index:99999;right:24px;top:96px;width:320px;max-height:calc(100vh - 120px);overflow:auto;box-sizing:border-box;font:12px/1.35 'Bricolage Grotesque',system-ui,'Segoe UI',sans-serif;color:#e8e6e1;background:#17191c;border:1px solid #33363a;border-radius:8px;box-shadow:0 8px 30px #0009;text-align:left}
+	${P}{position:fixed;z-index:99999;right:24px;top:96px;width:320px;max-height:calc(100vh - 120px);overflow:auto;box-sizing:border-box;font:12px/1.35 'Bricolage Grotesque', system-ui, -apple-system, 'Segoe UI', sans-serif;color:#e8e6e1;background:#17191c;border:1px solid #33363a;border-radius:8px;box-shadow:0 8px 30px #0009;text-align:left}
 	${P} *{box-sizing:border-box}
 	${P} button,${P} select,${P} input{font:inherit;letter-spacing:normal;text-transform:none;line-height:1.35}
 	${P} .rrc-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #33363a;background:#1d2023}
@@ -3227,7 +3253,7 @@
 	${P} .rrc-w{display:block;margin-top:2px;color:#d4b56c}
 	${P} .rrc-n{float:right;margin-left:8px;font-size:11px;font-weight:700;color:#a8a59d}
 	${P} .rrc-bar{display:flex;align-items:center;gap:8px;margin:0 10px 8px}
-	${P} .rrc-last{flex:1;min-height:16px;font-weight:700;color:#4cc38a}
+	${P} .rrc-last{flex:1;min-height:16px;font-weight:700;color:#e8e6e1}${P} .rrc-last.rrc-ok{color:#4cc38a}${P} .rrc-last.rrc-warn{color:#f0913e}${P} .rrc-last.rrc-bad{color:#f06a5f}
 	${P} .rrc-toggle,${P} .rrc-link{padding:4px 0;background:none;border:0;color:#d4b56c;text-decoration:underline;cursor:pointer}
 	${P} h4{margin:8px 10px 4px;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#a8a59d}
 	${P} ol,${P} ul{margin:0 10px 8px;padding:0;list-style:none}
@@ -3254,7 +3280,7 @@
 	`;
 
 	const Panel = {
-		box: null, plan: null, aim: null, html: "", last: "", note: "", open: false,
+		box: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false,
 		refresh() { if (booted) safe("panel", () => this.draw()); },
 		draw() {
 			let crime = null, root = null;
@@ -3262,7 +3288,7 @@
 			const pass = !!crime && Gate.pass();
 			this.plan = pass ? crime.plan(crime.readTargets(root), loadState(), order()) : null;
 			const a = this.plan?.queue[0] || null;
-			this.setAim(a?.target.row || null);
+			this.setAim(a?.target.el || null); // on the card: the row's own children would paint over its outline
 			if (!crime) { this.box?.remove(); Object.assign(this, { box: null, html: "" }); return; }
 			const box = this.mount();
 			box.classList.toggle("rrc-compact", innerWidth - root.getBoundingClientRect().right < SIDE_ROOM_PX);
@@ -3274,12 +3300,13 @@
 			if (typed && q(box, ".rrc-key")) q(box, ".rrc-key").value = typed;
 			if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
 		},
-		setAim(row) {
-			if (row === this.aim && (!row || row.classList.contains("rrc-aim"))) return;
+		setAim(card) {
+			if (card === this.aim && (!card || card.classList.contains("rrc-aim"))) return;
 			this.aim?.classList.remove("rrc-aim");
-			row?.classList.add("rrc-aim");
-			this.aim = row;
+			card?.classList.add("rrc-aim");
+			this.aim = card;
 		},
+		say(text, tone = "") { Object.assign(this, { last: text, tone }); this.refresh(); },
 		mount() {
 			if (!document.getElementById("rrc-style")) {
 				const style = el("style", "", STYLE);
@@ -3299,7 +3326,7 @@
 					this.refresh();
 				});
 				box.addEventListener("keydown", (e) => {
-					if (e.repeat) return e.preventDefault(); // a held key repeats clicks: never more than one action per press
+					if (e.repeat && e.target.matches(".rrc-go, .rrc-park")) return e.preventDefault(); // a held key repeats clicks: never more than one action per press
 					if (e.key === "Enter" && e.target.matches(".rrc-key")) void this.save();
 				});
 				document.body.appendChild(box);
@@ -3316,7 +3343,7 @@
 			const p = this.plan, li = (cls, mark, html) => `<li class="${cls}"><span class="rrc-k">${mark}</span>${html}</li>`;
 			let h = a ? `<button type="button" class="rrc-go"><span class="rrc-n">${a.nerve} nerve</span><span class="rrc-v">${esc(a.verb)}</span><span class="rrc-w">${esc(where(a))}</span></button>` :
 				`<button type="button" class="rrc-go rrc-idle"><span class="rrc-v">Waiting</span><span class="rrc-w">Nothing to click right now</span></button>`;
-			h += `<div class="rrc-bar"><span class="rrc-last" role="status">${esc(this.last)}</span><button type="button" class="rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide details" : "Details"}</button></div><div class="rrc-more">`;
+			h += `<div class="rrc-bar"><span class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</span><button type="button" class="rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide details" : "Details"}</button></div><div class="rrc-more">`;
 			if (a) {
 				const recipe = Recipes.byName.get(a.target.scenario.toLowerCase());
 				const steps = recipe ? Arson.recipeSteps(recipe) : [];
@@ -3363,17 +3390,15 @@
 			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) void Runner.click(a); }
 			else if (b.matches(".rrc-reset")) {
 				const a = p?.queue[0];
-				if (!a) return;
+				if (!a || Runner.busy) return; // a press still waiting would write its own count over the reset
 				const st = loadState();
 				delete st.progress[a.target.key];
 				delete st.failed[a.target.key];
-				saveState(st);
-				this.last = `Reset: ${a.target.building} starts its recipe again`;
-				this.refresh();
+				saveCounts(a.target.key);
+				this.say(`Reset: ${a.target.building} starts its recipe again`);
 			} else if (b.matches(".rrc-copy")) {
 				Promise.resolve().then(() => navigator.clipboard.writeText(readLog().map((x) => JSON.stringify(x)).join("\n")))
-					.then(() => "Log copied", () => "Could not copy the log")
-					.then((said) => { this.last = said; this.refresh(); });
+					.then(() => this.say("Log copied", "ok"), () => this.say("Could not copy the log", "warn"));
 			} else if (b.matches(".rrc-save")) void this.save();
 			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.refresh(); }
 		},
