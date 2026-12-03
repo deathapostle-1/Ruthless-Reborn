@@ -2938,30 +2938,43 @@
     }
   ];
 
+	const STEP_KINDS = ["evidence", "place", "ignite", "stoke", "dampen"];
+	// A malformed remote entry would otherwise throw inside plan() or look profitable, so shape is checked here.
+	const validItems = (v) => v === undefined || (Array.isArray(v) && v.every((i) => i && typeof i === "object" && typeof i.resourceId === "string" && Number.isInteger(i.qty) && i.qty > 0));
+	const validRecipe = (r) => !!r && typeof r.scenarioName === "string" && !!r.actions && typeof r.actions === "object" &&
+		Number.isFinite(r.payoutMin) && Number.isFinite(r.payoutMax) &&
+		STEP_KINDS.every((k) => validItems(r.actions[k])) && (r.actions.stokeTime === undefined || typeof r.actions.stokeTime === "string");
+
 	const Recipes = {
 		byName: new Map(),
 		// Takes a list only if every entry looks like a recipe, so a bad download cannot empty the bundled one.
 		accept(list) {
 			if (!Array.isArray(list) || !list.length) return false;
-			if (!list.every((r) => r && typeof r.scenarioName === "string" && r.actions && typeof r.actions === "object")) return false;
+			if (!list.every(validRecipe)) return false;
 			this.byName = new Map(list.map((r) => [r.scenarioName.toLowerCase(), r]));
 			return true;
 		},
-		// Cached list if under a day old, else one fetch; the bundled list stays in use when anything fails.
+		// At most one fetch a day, counted from the last attempt even if it failed; the bundled list stays in use when anything fails.
 		async load() {
 			try {
 				let cached = null;
 				try { cached = JSON.parse(storeGet(RECIPES_STORAGE)); } catch (e) {}
-				if (cached && Number.isFinite(cached.at) && nowMs() - fromStored(cached.at) < RECIPES_MAX_AGE_MS && this.accept(cached.list)) return;
-				const list = await requestJson({ url: RECIPES_URL });
-				if (this.accept(list)) storeSet(RECIPES_STORAGE, JSON.stringify({ at: toStored(nowMs()), list }));
+				const fresh = cached && Number.isFinite(cached.at) && nowMs() - fromStored(cached.at) < RECIPES_MAX_AGE_MS;
+				if (fresh) { this.accept(cached.list); return; }
+				const at = toStored(nowMs());
+				let list = cached?.list;
+				try {
+					const got = await requestJson({ url: RECIPES_URL });
+					if (this.accept(got)) list = got;
+					else if (list) this.accept(list);
+				} catch (e) { log("recipes", e); if (list) this.accept(list); }
+				storeSet(RECIPES_STORAGE, JSON.stringify({ at, list }));
 			} catch (e) { log("recipes", e); }
 		},
 	};
 	Recipes.accept(SCENARIOS);
 
 	// ---- arson ----
-	const STEP_KINDS = ["evidence", "place", "ignite", "stoke", "dampen"];
 	const STEP_VERB = { evidence: "Plant", place: "Place", ignite: "Ignite with", stoke: "Stoke with", dampen: "Dampen with" };
 	// shortcut: evidence's real button title is unconfirmed; check it in Tom's run and adjust.
 	const STEP_TITLE = { evidence: "Place", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen" };
