@@ -3029,12 +3029,14 @@
 				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
 				if (state.outOf[t.key]) return skip("Out of " + state.outOf[t.key]);
 				if (t.title === "Collect" && !t.disabled) return act(0, ppn, { kind: "collect", verb: "Collect", title: "Collect", nerve: 2 });
+				if (t.title === "Collect") return void burning.push(t); // fire out, Torn not ready to pay: wait
 				if (t.title === "Inquire") return act(2, ppn, { kind: "inquire", verb: "Inquire", title: "Inquire", nerve: 0 });
 				if ((t.title === "Stoke" || t.title === "Dampen") && state.progress[t.key] === undefined) return void burning.push(t);
 				let done = state.progress[t.key] ?? 0;
-				// The page beats the count: a live Ignite, Stoke or Dampen button means that stage has begun.
-				const stage = { Ignite: "ignite", Stoke: "stoke", Dampen: "dampen" }[t.title];
-				if (stage && !t.disabled) done = Math.max(done, steps.findIndex((s) => s.kind === stage));
+				// The page beats the count: Ignite live means at least the ignite step; a lit fire (Stoke/Dampen) means ignition happened, never more.
+				const ignite = steps.findIndex((s) => s.kind === "ignite");
+				if (!t.disabled && t.title === "Ignite") done = Math.max(done, ignite);
+				else if (!t.disabled && (t.title === "Stoke" || t.title === "Dampen")) done = Math.max(done, ignite + 1);
 				const s = steps[done];
 				if (!s) return void burning.push(t);
 				const retry = state.failed[t.key] === done;
