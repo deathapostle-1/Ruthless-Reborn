@@ -703,18 +703,22 @@
 			return ((recipe.payoutMin + recipe.payoutMax) / 2 - cost) / (10 + items * 5 + extraNerve);
 		},
 
-		// 1.2.0. Pure: Torn's targets (TornData.targets, in Torn's list order) and each target's action log in, the next
-		// game action per target out. data says whether recipes and prices are in. Each action is one press of Torn's own.
-		plan({ targets, log, recipes, materials, order }) {
+		// 1.2.0. Pure: Torn's targets (TornData.targets, in Torn's list order), each target's action log and Torn's item
+		// stock (TornData.items) in, the next game action per target out. data says whether recipes and prices are in. Each
+		// action is one press of Torn's own. Every listed target not yet collected lands in exactly one of queue, parked,
+		// burning (a lit fire, nothing to press now), left (for the member) or waiting (no fire, nothing to press now).
+		plan({ targets, log, recipes, materials, items, order }) {
 			const data = Recipes.state !== "ok" ? "no-recipes" : Materials.state !== "ok" ? "no-prices" : "ok";
-			const burning = [], left = [], rows = [];
+			const burning = [], left = [], waiting = [], rows = [];
 			// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
 			const won = (e) => e.result === "success" || e.result === "INQUIRED";
+			// How many of an item the member can use: none when Torn lists none or marks it locked.
+			const stock = (tornId) => { const i = items.find((x) => x.itemID === tornId); return i && !i.locked ? i.total : 0; };
 			targets.forEach((t) => {
 				const subID = t.subID, entries = log.get(subID), last = entries[entries.length - 1], fire = t.snapshot;
 				const offered = (crimeID) => t.actions.find((x) => x.crimeID === crimeID);
 				const skip = (why) => void left.push({ subID, why });
-				const burns = () => void burning.push({ subID });
+				const later = () => void (fire ? burning : waiting).push({ subID });
 				const recipe = recipes.get(String(t.scenario).toLowerCase());
 				const breach = offered(ACTION.breach), inquire = offered(ACTION.inquire), plant = offered(ACTION.plant), collect = offered(ACTION.collect);
 				const ppn = recipe && data === "ok" ? Arson.profitPerNerve(recipe, breach ? breach.nerve : 0) : 0;
@@ -725,25 +729,31 @@
 				};
 				// Collected: finished, though Torn's list can show Collect a while longer (or, after the last target, until the next one).
 				if (entries.some((e) => e.crimeID === ACTION.collect && won(e))) return;
+				if (fire?.onScene) return later(); // nothing, not even a dismiss, while responders are on scene
 				// Failed (not enough or too much damage) and over: Torn's own dismiss clears it, spending nothing.
 				if (t.failReason && !t.actions.length) return act(0, "dismiss", ACTION.prepare, 0, "Dismiss", { sub: t.failReason });
-				if (fire?.onScene) return burns(); // Torn offers nothing while responders are on scene
 				if (collect) return act(0, "collect", collect.crimeID, collect.nerve, "Collect");
-				if (t.failReason) return burns(); // no item goes into a failed job
+				if (t.failReason) return later(); // no item goes into a failed job
 				// Past Inquire with no Inquire seen in this browser: its steps so far are unknown.
 				if (!inquire && !log.ready(subID)) return skip("Started outside RR Crimes — finish by hand");
-				if (data !== "ok") return; // held, never pressed, until recipes and prices are both in
+				if (data !== "ok") return later(); // held, never pressed, until recipes and prices are both in
 				if (!recipe) return skip("No recipe in the Ledger.");
 				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
 				const steps = Arson.recipeSteps(recipe);
 				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
-				// Price decides only whether to start: before Inquire and again before the first action that costs nerve (with
-				// Breach's nerve once Torn offers it). A started target is finished whatever prices say now.
+				// Price and stock decide only whether to start: before Inquire and again before the first action that costs nerve
+				// (with Breach's nerve once Torn offers it). A started target is finished whatever prices say now.
 				if (!entries.some((e) => e.crimeID !== ACTION.inquire && won(e))) {
 					const unpriced = steps.find((s) => !materials.get(s.resourceId).priced);
 					if (unpriced) return skip("No market price for " + unpriced.item);
 					if (ppn <= 0) return skip("Ledger says this loses money.");
 					if (ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve (${usdK(ppn)})`);
+					// No nerve goes into a target the member cannot finish: every item the recipe uses up, and one of each tool.
+					const short = steps.find((s) => {
+						const m = materials.get(s.resourceId);
+						return stock(m.tornId) < (m.isTool ? 1 : steps.filter((x) => x.resourceId === s.resourceId).length);
+					});
+					if (short) return skip("Out of " + short.item);
 				}
 				if (inquire) return act(2, "inquire", inquire.crimeID, inquire.nerve, "Inquire");
 				if (breach) return act(1, "breach", breach.crimeID, breach.nerve, "Breach");
@@ -759,19 +769,19 @@
 					if (!s || s.kind !== kind || materials.get(s.resourceId).tornId !== e.itemID) return skip("Off recipe — finish by hand");
 					done++;
 				}
-				const s = todo[done], a = s && offered(ACTION[s.kind]);
+				const s = todo[done], a = s && offered(ACTION[s.kind]), itemID = s ? materials.get(s.resourceId).tornId : null;
+				if (s && stock(itemID) < 1) return skip("Out of " + s.item);
 				// Torn's own limits: no Stoke at 100% damage, no Dampen once the fire is out.
 				const usable = a && !(s.kind === "stoke" && t.damage >= 100) && !(s.kind === "dampen" && fire && fire.areas.every((x) => !x.current));
-				// Nothing to press now: a lit fire is watched; before any fire, wait for Torn to offer the step.
-				if (!usable) { if (fire) burns(); return; }
+				if (!usable) return later(); // nothing to press now: Torn does not offer the step (or every step is done)
 				act(s.park ? 3 : 1, s.kind, a.crimeID, a.nerve, STEP_VERB[s.kind] + " " + s.item,
-					{ itemID: materials.get(s.resourceId).tornId, item: s.item, sub: s.of > 1 ? `${s.n} of ${s.of}` : "" });
+					{ itemID, item: s.item, sub: s.of > 1 ? `${s.n} of ${s.of}` : "" });
 			});
 			const live = rows.filter((r) => r.rank !== 3);
 			// Array sort is stable, so ties keep Torn's list order.
 			if (order === "stage") live.sort((a, b) => a.rank - b.rank);
 			else if (order === "profit") live.sort((a, b) => b.ppn - a.ppn);
-			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, data };
+			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, waiting, data };
 		},
 
 		// 1.1.0, until the runner reads Torn's data. Pure: targets and saved state in, what to click next out.
