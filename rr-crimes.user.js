@@ -482,6 +482,8 @@
 	// shortcut: evidence's real button title is unconfirmed; check it in Tom's run and adjust.
 	const STEP_TITLE = { evidence: "Place", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen" };
 	const text = (e) => (e && e.textContent || "").trim();
+	// Profit per nerve as the Ledger shows it: rounded down to $100, in thousands, with any minus sign before the dollar sign.
+	const usdK = (n) => { const k = Math.floor(n / 100) / 10; return (k < 0 ? "-$" : "$") + Math.abs(k).toFixed(1) + "k"; };
 	// The item a target's slot holds ("Gasoline selected" → "Gasoline"), or null.
 	const slotItem = (root) => {
 		const label = q(root, sel("itemButton"))?.getAttribute("aria-label") || "";
@@ -564,8 +566,7 @@
 				const unpriced = !started && steps.find((s) => !Materials.byId.get(s.resourceId).priced);
 				if (unpriced) return skip("No market price for " + unpriced.item);
 				if (!started && ppn <= 0) return skip("Ledger says this loses money.");
-				// Shown as the Ledger shows it: rounded down to $100.
-				if (!started && ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve ($${(Math.floor(ppn / 100) / 10).toFixed(1)}k)`);
+				if (!started && ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve (${usdK(ppn)})`);
 				if (t.title === "Inquire") return act(2, ppn, { kind: "inquire", verb: "Inquire", title: "Inquire", nerve: 0 });
 				// Out of an item holds back only the recipe step; the target can still be collected.
 				if (state.outOf[t.key]) return skip("Out of " + state.outOf[t.key]);
@@ -1204,8 +1205,7 @@
 		.rrc .rrc-leftfor { display: grid; gap: 2px; max-height: 30vh; overflow-y: auto; font-size: 11.5px; color: var(--rrc-muted); }
 		.rrc .rrc-leftfor li { display: flex; align-items: center; gap: 8px; }
 		.rrc .rrc-leftfor b { font-weight: 700; color: var(--rrc-text); }
-		.rrc .rrc-last { font-size: 12px; font-weight: 700; color: var(--rrc-text); }
-		.rrc .rrc-last:empty { display: none; }
+		.rrc .rrc-last { min-height: 1.35em; font-size: 12px; font-weight: 700; color: var(--rrc-text); } /* room kept while empty: the first click does not move the list */
 		.rrc .rrc-last.rrc-ok { color: var(--rrc-ok); }
 		.rrc .rrc-last.rrc-warn { color: var(--rrc-close); }
 		.rrc .rrc-last.rrc-bad { color: var(--rrc-below); }
@@ -1309,8 +1309,7 @@
 			const readouts = `<dl class="rrc-readouts">${
 				cell("Target", a ? a.target.building : "—", a ? a.target.scenario : "", " rrc-target", a ? `${a.target.building} · ${a.target.scenario}` : "")}${
 				cell("Step", a && steps.length ? `${at} of ${total}` : "—", a ? a.kind : "")}${
-				// Shown as the Ledger shows it: rounded down to $100.
-				cell("Profit", ppn === null ? "—" : `$${(Math.floor(ppn / 100) / 10).toFixed(1)}k`, ppn === null ? "" : "per nerve")}${
+				cell("Profit", ppn === null ? "—" : usdK(ppn), ppn === null ? "" : "per nerve")}${
 				cell("Ready", String(p.queue.length), p.queue.length === 1 ? "target" : "targets")}</dl>`;
 			const picker = `<label class="rrc-pick rrc-trigger"><span class="rrc-trigger__text"><span class="rrc-trigger__over">Order</span><select class="rrc-order">${
 				ORDERS.map(([v, label]) => `<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></span>${icon("chevron", 14, "rrc-trigger__chev")}</label>`;
@@ -1353,7 +1352,8 @@
 				`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
 				`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div></section>` +
 				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">This page</h3><div class="rrc-key__actions">` +
-				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button><button type="button" class="rrc-btn rrc-btn--ghost rrc-reset">Reset aimed target</button></div></section>` +
+				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button><button type="button" class="rrc-btn rrc-btn--ghost rrc-reset">Reset aimed target</button></div>` +
+				`<p class="rrc-last" role="status"></p></section>` +
 				`<p class="rrc-panel__section rrc-panel__version"><span>RR Crimes</span><span class="rrc-chip">v${VERSION}</span></p></div></section>`);
 			sheet.id = "rrc-settings";
 			// Closes only when the click began on the backdrop: a text-selection drag out of the key field must not close it.
@@ -1374,10 +1374,14 @@
 			document.removeEventListener("keydown", this.onEsc);
 			if (this.box) q(this.box, ".rrc-gear")?.focus();
 		},
-		// Keeps an open sheet's status, and its Reset (the aimed target while it is on a recipe step), up to date.
+		// Keeps an open sheet's status, its Reset (the aimed target while it is on a recipe step) and its copy of the last
+		// result (the sheet covers the bar's on a phone) up to date.
 		drawSheet(a) {
 			if (!this.sheet?.isConnected) return;
 			const [state, text] = this.access(), status = q(this.sheet, ".rrc-key__status"), reset = q(this.sheet, ".rrc-reset");
+			const last = q(this.sheet, ".rrc-last"), tone = "rrc-last" + (this.tone ? " rrc-" + this.tone : "");
+			if (last.textContent !== this.last) last.textContent = this.last;
+			if (last.className !== tone) last.className = tone;
 			const say = this.note || (state === "nokey" ? "No API key set. Ruthless Reborn members only: paste your Torn API key (Public Access)." : text);
 			if (status.textContent !== say) status.textContent = say;
 			status.dataset.state = this.note ? (/^(Could not|Keys are)/.test(this.note) ? "bad" : "wait") : { ok: "ok", denied: "bad", unavailable: "bad", verifying: "wait" }[state] || "";
@@ -1402,8 +1406,9 @@
 			const b = e.target.closest?.("button");
 			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
 			const p = this.plan;
-			if (b.matches(".rrc-go")) { if (p?.queue[0]) void Runner.click(p.queue[0]); }
-			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) void Runner.click(a); }
+			// Left for you closes first: the click's own redraw shrinks the bar before the runner brings the row into view under it.
+			if (b.matches(".rrc-go")) { if (p?.queue[0]) { this.open = false; void Runner.click(p.queue[0]); } }
+			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) { this.open = false; void Runner.click(a); } }
 			else if (b.matches(".rrc-reset")) {
 				const key = b.dataset.key;
 				if (!key || Runner.busy) return; // a press still waiting would write its own count over the reset
