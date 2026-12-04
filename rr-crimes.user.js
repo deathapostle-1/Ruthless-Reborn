@@ -509,6 +509,8 @@
 			try { DB = JSON.parse(text).DB; } catch (e) { return; }
 			const list = DB?.crimesByType?.targets;
 			if (!Array.isArray(list) || DB.uiError) return;
+			// A list with no targets is ignored (what Torn sends in jail or hospital is not known): every target stays tracked until collected.
+			if (req.step === "crimesList" && !list.length) return;
 			if (Number.isFinite(DB.time)) this.offset = Date.now() - DB.time * 1000; // as Torn times its fires
 			if (Array.isArray(DB.crimesByType.availableItems)) this.items = DB.crimesByType.availableItems;
 			if (req.step === "crimesList") {
@@ -537,30 +539,33 @@
 	// ---- action-log ----
 	// Each target's actions, from Torn's attempt replies (presses by hand too), kept in this browser only and shared by its
 	// tabs through the script manager's store. A target's log is deleted when it leaves Torn's list; nothing is sent anywhere.
+	// Each target's log has its own key, so a tab writing one target never writes back another tab's older copy of a
+	// different target (the store reaches other tabs late). The index key lists the targets with a log: a race on it
+	// can only leave a subID out (its log is still deleted once its target leaves a tab's list) or keep a dropped one
+	// (dropped again at the next list); it never loses an action.
 	const ACTIONS_STORAGE = "rr_crimes_actions_v1";
+	const readList = (k) => { try { const v = JSON.parse(storeGet(k)); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
 	const ActionLog = {
-		all() {
-			try { const all = JSON.parse(storeGet(ACTIONS_STORAGE)); return all && typeof all === "object" && !Array.isArray(all) ? all : {}; } catch (e) { return {}; }
-		},
-		get(subID) { return this.all()[subID] || []; },
+		key: (subID) => ACTIONS_STORAGE + ":" + subID,
+		get(subID) { return readList(this.key(subID)); },
 		// False until this browser saw the target's Inquire: a target started elsewhere is "Started outside RR Crimes".
 		ready(subID) { return this.get(subID).some((e) => e.crimeID === ACTION.inquire); },
-		subIDs() { return Object.keys(this.all()).map(Number); },
+		subIDs() { return readList(ACTIONS_STORAGE).filter(Number.isSafeInteger); },
 		// Adds a reply's entry unless that reply is already in (seen twice, here or in another tab). Returns the entry or null.
 		add(subID, id, fields) {
-			const all = this.all(), list = all[subID] || [];
+			const list = this.get(subID);
 			if (list.some((e) => e.id === id)) return null;
 			const ignite = list.filter((e) => e.crimeID === ACTION.ignite && e.result === "success").pop();
 			const entry = { ...fields, secondsAfterIgnite: ignite ? Math.round((fields.at - ignite.at) / 1000) : null, id };
-			all[subID] = list.concat(entry);
-			storeSet(ACTIONS_STORAGE, JSON.stringify(all));
+			storeSet(this.key(subID), JSON.stringify(list.concat(entry)));
+			const ids = this.subIDs();
+			if (!ids.includes(subID)) storeSet(ACTIONS_STORAGE, JSON.stringify(ids.concat(subID)));
 			return entry;
 		},
 		drop(subID) {
-			const all = this.all();
-			if (!(subID in all)) return;
-			delete all[subID];
-			storeSet(ACTIONS_STORAGE, JSON.stringify(all));
+			storeDelete(this.key(subID));
+			const ids = this.subIDs();
+			if (ids.includes(subID)) storeSet(ACTIONS_STORAGE, JSON.stringify(ids.filter((x) => x !== subID)));
 		},
 	};
 
