@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         RR Crimes
 // @namespace    txm.private.rr-crimes
-// @version      1.1.0
+// @version      1.2.0
 // @author       TXM [1712536]
 // @description  One-button crime helper for Ruthless Reborn: Arson first
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/feat/rr-crimes/rr-crimes.user.js
 // @downloadURL  https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/feat/rr-crimes/rr-crimes.user.js
 // @match        https://www.torn.com/page.php?sid=crimes*
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @grant        GM.getValue
@@ -17,14 +17,19 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        unsafeWindow
 // @connect      rr-script-auth.deathapostle1.workers.dev
 // @connect      balaclava.app
 // ==/UserScript==
 
 (function() {
 	"use strict";
+	// The real page window, from the script manager's sandbox or in TornPDA (which has no unsafeWindow).
+	const PAGE = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
+	if (PAGE.__rrCrimes) return; // one copy per page (TornPDA can inject a script twice)
+	PAGE.__rrCrimes = true;
 
-	const VERSION = "1.1.0";
+	const VERSION = "1.2.0";
 	const AUTH_API = "https://rr-script-auth.deathapostle1.workers.dev";
 	const RECIPES_URL = "https://balaclava.app/arsonists-ledger/scenarios.json";
 	const MATERIALS_URL = AUTH_API + "/v1/crimes/arson/materials";
@@ -416,6 +421,151 @@
 		onGateChange();
 		void Gate.refresh();
 	}
+
+	// ---- torn-data ----
+	// Torn's own Arson data, read from the crimesData replies the page already asks for: the target list (step crimesList,
+	// on open, every 5 s and on focus) and the answer to each action (step attempt), presses by hand included. The script
+	// never asks Torn for anything itself, and the page receives every reply exactly as Torn sent it.
+	const ARSON_TYPE = "13";
+	// Torn's action ids (crimeID); 327 dismisses or abandons a target.
+	const ACTION = { prepare: 327, inquire: 328, breach: 329, plant: 330, place: 331, ignite: 332, stoke: 333, dampen: 334, collect: 335 };
+
+	// The Arson request a page request is: the list (typeID in its form body) or an attempt (ids in the URL). Anything
+	// else, other steps and other crimes, is null.
+	function arsonRequest(input, init) {
+		const p = new URL(typeof input === "string" ? input : input?.url || String(input), location.href).searchParams;
+		if (p.get("sid") !== "crimesData") return null;
+		const step = p.get("step");
+		if (step === "crimesList") {
+			const body = init?.body;
+			const typeID = typeof body?.get === "function" ? body.get("typeID") : typeof body === "string" ? new URLSearchParams(body).get("typeID") : null;
+			return typeID === ARSON_TYPE ? { step } : null;
+		}
+		if (step !== "attempt" || p.get("typeID") !== ARSON_TYPE) return null;
+		const crimeID = Number(p.get("crimeID")), subID = Number(p.get("value1")), item = p.get("value2") || "";
+		if (!Number.isSafeInteger(crimeID) || !Number.isSafeInteger(subID) || crimeID < 1 || subID < 1) return null;
+		return { step, crimeID, subID, itemID: /^\d+$/.test(item) ? Number(item) : null };
+	}
+
+	// A target as the script keeps it, from Torn's entry for it.
+	function tornTarget(t) {
+		const flames = Array.isArray(t.flamesPrefetch) ? t.flamesPrefetch : [];
+		return {
+			subID: Number(t.subID), building: t.title, scenario: t.story, type: t.type,
+			actions: (t.availableActions || []).map((a) => ({ crimeID: a.crimeID, nerve: a.nerve, title: a.title })),
+			damage: t.damage ?? 0, failReason: t.failReason || null, investigation: t.investigation ?? null,
+			icons: t.icons || [], suitable: t.suitable || [], itemsNeeded: t.itemsNeeded || [], sort: t.sort,
+			// The fire as Torn draws it now: its latest timed reading at or before Torn's clock, the first while none is due.
+			get snapshot() {
+				const now = (Date.now() - TornData.offset) / 1000, f = flames.filter((x) => x.time <= now).pop() || flames[0];
+				return f ? { areas: f.areas, averageIntensity: f.averageIntensity, onScene: !!f.firefightersInProgress, incoming: !!f.firefightersIncoming } : null;
+			},
+		};
+	}
+
+	const TornData = {
+		targets: new Map(), items: [], offset: 0, listeners: {},
+		on(event, fn) { (this.listeners[event] = this.listeners[event] || []).push(fn); },
+		emit(event, arg) { for (const fn of this.listeners[event] || []) safe("torn-data " + event, () => fn(arg)); },
+		// Listens to the page's own fetch and XHR. It reads a copy of each reply and swallows its own errors, so the page
+		// gets the same reply, at the same time, whatever happens here; if listening cannot be set up, the page is left as it was.
+		install() {
+			// shortcut: Firefox's script sandbox (exportFunction present) is not listened to, as its page cannot call plain
+			// wrappers and would lose its own requests; wrap with exportFunction if members play on Firefox.
+			if (typeof exportFunction === "function") return;
+			try {
+				const page = PAGE, pageFetch = page.fetch;
+				if (typeof pageFetch === "function") {
+					page.fetch = function (input, init) {
+						const reply = pageFetch.apply(this, arguments);
+						safe("torn-data", () => {
+							const req = arsonRequest(input, init);
+							// A request that fails is the page's to see; this copy only drops it.
+							if (req) reply.then((r) => r.clone().text()).then((text) => safe("torn-data", () => TornData.take(req, text)), () => {});
+						});
+						return reply;
+					};
+				}
+				const xhr = page.XMLHttpRequest?.prototype;
+				if (xhr) {
+					const open = xhr.open, send = xhr.send, urls = new WeakMap();
+					xhr.open = function (method, url) {
+						safe("torn-data", () => urls.set(this, url));
+						return open.apply(this, arguments);
+					};
+					xhr.send = function (body) {
+						safe("torn-data", () => {
+							const req = arsonRequest(urls.get(this), { body });
+							if (req) this.addEventListener("load", () => safe("torn-data", () => TornData.take(req, this.responseText)));
+						});
+						return send.apply(this, arguments);
+					};
+				}
+			} catch (e) { log("torn-data install", e); }
+		},
+		// One reply. A list replaces the targets; an attempt updates its target and goes in the action log.
+		take(req, text) {
+			let DB;
+			try { DB = JSON.parse(text).DB; } catch (e) { return; }
+			const list = DB?.crimesByType?.targets;
+			if (!Array.isArray(list) || DB.uiError) return;
+			if (Number.isFinite(DB.time)) this.offset = Date.now() - DB.time * 1000; // as Torn times its fires
+			if (Array.isArray(DB.crimesByType.availableItems)) this.items = DB.crimesByType.availableItems;
+			if (req.step === "crimesList") {
+				const before = new Set([...this.targets.keys(), ...ActionLog.subIDs()]);
+				this.targets = new Map(list.map((t) => [Number(t.subID), tornTarget(t)]));
+				// A target no longer listed (collected, dismissed, expired) is gone: listeners still read its log, then it is deleted.
+				for (const subID of before) {
+					if (this.targets.has(subID)) continue;
+					this.emit("gone", subID);
+					ActionLog.drop(subID);
+				}
+				return this.emit("list", this.targets);
+			}
+			// Torn shows no outcome when the reply answers another action than the one pressed; neither does this.
+			const outcome = DB.outcome;
+			if (!outcome || Number(DB.lastSubCrimeIDByType) !== req.crimeID) return;
+			const raw = list.find((t) => Number(t.subID) === req.subID);
+			if (raw) this.targets.set(req.subID, tornTarget(raw));
+			// outcome.ID names Torn's story text, not the action, so the reply's second keeps two alike presses apart.
+			const entry = ActionLog.add(req.subID, `${req.crimeID}:${outcome.ID}:${DB.time}`,
+				{ crimeID: req.crimeID, itemID: req.itemID, at: Date.now(), result: outcome.result, damage: raw ? raw.damage ?? 0 : null });
+			if (entry) this.emit("attempt", { subID: req.subID, entry, target: this.targets.get(req.subID) || null });
+		},
+	};
+
+	// ---- action-log ----
+	// Each target's actions, from Torn's attempt replies (presses by hand too), kept in this browser only and shared by its
+	// tabs through the script manager's store. A target's log is deleted when it leaves Torn's list; nothing is sent anywhere.
+	const ACTIONS_STORAGE = "rr_crimes_actions_v1";
+	const ActionLog = {
+		all() {
+			try { const all = JSON.parse(storeGet(ACTIONS_STORAGE)); return all && typeof all === "object" && !Array.isArray(all) ? all : {}; } catch (e) { return {}; }
+		},
+		get(subID) { return this.all()[subID] || []; },
+		// False until this browser saw the target's Inquire: a target started elsewhere is "Started outside RR Crimes".
+		ready(subID) { return this.get(subID).some((e) => e.crimeID === ACTION.inquire); },
+		subIDs() { return Object.keys(this.all()).map(Number); },
+		// Adds a reply's entry unless that reply is already in (seen twice, here or in another tab). Returns the entry or null.
+		add(subID, id, fields) {
+			const all = this.all(), list = all[subID] || [];
+			if (list.some((e) => e.id === id)) return null;
+			const ignite = list.filter((e) => e.crimeID === ACTION.ignite && e.result === "success").pop();
+			const entry = { ...fields, secondsAfterIgnite: ignite ? Math.round((fields.at - ignite.at) / 1000) : null, id };
+			all[subID] = list.concat(entry);
+			storeSet(ACTIONS_STORAGE, JSON.stringify(all));
+			return entry;
+		},
+		drop(subID) {
+			const all = this.all();
+			if (!(subID in all)) return;
+			delete all[subID];
+			storeSet(ACTIONS_STORAGE, JSON.stringify(all));
+		},
+	};
+
+	// Now, at document-start, before Torn's own scripts ask for anything. Everything that touches the page waits for Boot.
+	TornData.install();
 
 	// ---- recipes ----
 	// Recipes: Torn Arsonist's Ledger by Yukio [906148] (balaclava.app), read live.
@@ -1463,8 +1613,6 @@
 
 	// ---- boot ----
 	safe("boot", () => {
-		if (window.__rrCrimes) return; // one copy per page (TornPDA can inject a script twice)
-		window.__rrCrimes = true;
 		const start = () => {
 			booted = true;
 			// 1.0.0 kept the recipes and their last fetch time under this key; 1.1.0 reads them live and never reads it.
@@ -1480,8 +1628,8 @@
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
 		};
-		// Some script managers run scripts before the page has a <body>: start once it has one.
-		if (document.body && document.head) start();
+		// The script runs at document-start, before the page has a <body>: the bar starts once the page is parsed.
+		if (document.readyState !== "loading") start();
 		else document.addEventListener("DOMContentLoaded", () => safe("boot", start), { once: true });
 	});
 })();
