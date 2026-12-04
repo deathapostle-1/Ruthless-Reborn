@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RR OC Autopilot
 // @namespace    txm.private.oc-autopilot
-// @version      2.3.0
+// @version      2.3.1
 // @author       TXM [1712536]
 // @description  Private OC planning assistant
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/main/rr-oc-autopilot.user.js
@@ -25,7 +25,7 @@
 (function() {
 	"use strict";
 
-	const VERSION = "2.3.0";
+	const VERSION = "2.3.1";
 	const AUTH_API = "https://rr-script-auth.deathapostle1.workers.dev";
 	const ZZCRAFT_API = "https://api.torn.zzcraft.net";
 	const ZZCRAFT_USERAGENT = `rr-oc-userscript/${VERSION}`; // Per-user ZZCraft logging
@@ -698,7 +698,8 @@
 		.rr-toolbar :where(p, ul, li, label), .rr-set :where(p, h2, h3, h4, dl, dt, dd, label, details, summary) { margin: 0; padding: 0; font-family: inherit; letter-spacing: normal; text-transform: none; }
 		.rr-toolbar ul { list-style: none; }
 		.rr-toolbar [hidden], .rr-set [hidden], .rr-meta [hidden] { display: none !important; }
-		.rr-toolbar :focus-visible, .rr-set :focus-visible { outline: 2px solid var(--rr-accent); outline-offset: 2px; }
+		.rr-toolbar :focus-visible { outline: 2px solid var(--rr-accent); outline-offset: 2px; }
+		.rr-set :focus-visible { outline: 2px solid var(--rr-accent); outline-offset: 2px; }
 		.rr-vh { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 		.rr-ico { display: block; flex: none; pointer-events: none; }
 		.rr-skull { display: block; flex: none; max-width: none; }
