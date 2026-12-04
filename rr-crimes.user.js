@@ -1303,6 +1303,9 @@
 				if (this.pinned && this.at === m) this.hide();
 				else safe("tip", () => { this.show(m); this.pinned = this.at === m; });
 			}, true);
+			// A tap's mouse-up reaches Torn, which closes an open item picker on one (and may redraw the row, so the click can
+			// be lost): from its mouse-down, that closing is the member's doing, not a miss.
+			document.addEventListener("mousedown", (e) => { if (mark(e)) Runner.opened = null; }, true);
 			addEventListener("scroll", () => this.at && this.place(), { capture: true, passive: true });
 		},
 		show(m) {
