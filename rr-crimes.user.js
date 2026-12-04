@@ -444,13 +444,14 @@
 	};
 
 	const Materials = {
-		byId: new Map(), state: "loading", fetchedAt: 0, busy: false, due: 0,
+		byId: new Map(), state: "loading", fetchedAt: 0, busy: false, due: 0, timer: null,
 		accept(data) {
 			const list = data?.materials;
 			if (!Array.isArray(list) || !list.length || !list.every(validMaterial) || !Number.isFinite(data.fetchedAt)) return false;
-			// Price 0 is the server's "Torn gave none": an item used up with no price would look free, so it counts as missing.
-			const known = list.filter((m) => m.isTool || m.price > 0);
-			Object.assign(this, { byId: new Map(known.map((m) => [m.id, m])), fetchedAt: data.fetchedAt, state: "ok" });
+			// Price 0 is the server's "Torn gave none". The item is kept (named, so a started target can finish) but marked
+			// unpriced: plan() starts no target that would use one up, as it would look free. A tool's price is never used.
+			const byId = new Map(list.map((m) => [m.id, { ...m, priced: m.isTool || m.price > 0 }]));
+			Object.assign(this, { byId, fetchedAt: data.fetchedAt, state: "ok" });
 			return true;
 		},
 		// Members only: read while signed in, again every hour, and a minute after a failure. A failed read
@@ -467,7 +468,9 @@
 				wait = Math.max(DATA_RETRY_MS, e?.retryAfter || 0);
 			} finally { this.busy = false; }
 			this.due = nowMs() + wait;
-			setTimeout(() => this.refresh(), wait);
+			// Replaces the pending read, so a sign-in or a wake after sleep never starts a second hourly chain.
+			if (this.timer) clearTimeout(this.timer);
+			this.timer = setTimeout(() => this.refresh(), wait);
 		},
 		refresh() { void this.load().then(() => Panel.refresh()); },
 		// A read that came due while signed out happens at the next sign-in.
@@ -555,6 +558,8 @@
 				// Ignite live, or a lit fire with a count) is finished whatever prices say now, or those items are wasted.
 				const n = state.progress[t.key];
 				const started = t.title !== "Inquire" && (n > 0 || (t.title === "Ignite" && !t.disabled) || ((t.title === "Stoke" || t.title === "Dampen") && n !== undefined));
+				const unpriced = !started && steps.find((s) => !Materials.byId.get(s.resourceId).priced);
+				if (unpriced) return skip("No market price for " + unpriced.item);
 				if (!started && ppn <= 0) return skip("Ledger says this loses money.");
 				// Shown as the Ledger shows it: rounded down to $100.
 				if (!started && ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve ($${(Math.floor(ppn / 100) / 10).toFixed(1)}k)`);
@@ -644,6 +649,19 @@
 			else st.progress[key] = a.step + 1;
 		} else st.failed[key] = a.step;
 		saveCounts(key);
+	}
+	// A target at Inquire has nothing in it. A count under its key was left by an earlier target that ended outside this
+	// script (collected or abandoned by hand, failed, expired) and would make this one look started, past the $5k floor.
+	function forgetInquired(targets) {
+		if (Runner.busy) return; // a press still waiting writes its own count, as with Reset
+		const st = loadState();
+		for (const t of targets) {
+			if (t.title !== "Inquire" || t.disabled || !(t.key in st.progress || t.key in st.failed)) continue;
+			delete st.progress[t.key];
+			delete st.failed[t.key];
+			delete late[t.key];
+			saveCounts(t.key);
+		}
 	}
 	function readLog() {
 		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
@@ -885,7 +903,9 @@
 			let crime = null, root = null;
 			for (const c of CRIMES) if ((root = c.detect())) { crime = c; break; }
 			const pass = !!crime && Gate.pass();
-			this.plan = pass ? crime.plan(crime.readTargets(root), loadState(), order()) : null;
+			const targets = pass ? crime.readTargets(root) : [];
+			if (pass) forgetInquired(targets);
+			this.plan = pass ? crime.plan(targets, loadState(), order()) : null;
 			const a = this.plan?.queue[0] || null;
 			this.setAim(a?.target.el || null); // on the card: the row's own children would paint over its outline
 			if (!crime) { this.box?.remove(); Object.assign(this, { box: null, html: "" }); return; }
@@ -947,7 +967,8 @@
 			h += `<div class="rrc-bar"><span class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</span><button type="button" class="rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide details" : "Details"}</button></div><div class="rrc-more">`;
 			if (a) {
 				const recipe = Recipes.byName.get(a.target.scenario.toLowerCase());
-				const steps = recipe && p.data === "ok" ? Arson.recipeSteps(recipe) : [];
+				const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe) : [];
+				const steps = all.some((s) => s.item === null) ? [] : all; // an item the server's list lacks: no half-named steps
 				const at = a.kind === "collect" ? steps.length : a.kind === "inquire" ? -1 : a.step;
 				h += `<h4>Recipe · ${esc(a.target.scenario)}</h4><ol class="rrc-recipe">`;
 				if (a.kind === "inquire") h += li("rrc-now", "▸", "<span>Inquire</span>");
