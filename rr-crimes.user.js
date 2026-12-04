@@ -468,7 +468,7 @@
 	}
 
 	const TornData = {
-		targets: new Map(), items: [], offset: 0, listeners: {},
+		targets: new Map(), items: [], offset: 0, empty: false, listeners: {},
 		on(event, fn) { (this.listeners[event] = this.listeners[event] || []).push(fn); },
 		emit(event, arg) { for (const fn of this.listeners[event] || []) safe("torn-data " + event, () => fn(arg)); },
 		// Listens to the page's own fetch and XHR. It reads a copy of each reply and swallows its own errors, so the page
@@ -515,8 +515,10 @@
 			if (req.step === "prepare") return void (DB?.outcome && !DB.uiError && this.answer(req, DB, null));
 			const list = DB?.crimesByType?.targets;
 			if (!Array.isArray(list) || DB.uiError) return;
-			// A list with no targets is ignored (what Torn sends in jail or hospital is not known): every target stays tracked until collected.
-			if (req.step === "crimesList" && !list.length) return;
+			// A list with no targets is ignored (what Torn sends in jail or hospital is not known): every target stays tracked until
+			// collected. It still says that Torn's list came, with nothing in it ("empty"), until a list with targets comes.
+			if (req.step === "crimesList" && !list.length) { this.empty = true; return this.emit("empty"); }
+			if (req.step === "crimesList") this.empty = false;
 			if (Number.isFinite(DB.time)) this.offset = Date.now() - DB.time * 1000; // as Torn times its fires
 			if (Array.isArray(DB.crimesByType.availableItems)) this.items = DB.crimesByType.availableItems;
 			if (req.step === "crimesList") {
@@ -788,11 +790,13 @@
 
 	// ---- runner ----
 	// What the button presses comes from Torn's data only: its list (TornData.targets, in Torn's order) and each target's
-	// action log, which Torn's replies fill (presses by hand and other tabs' too); the runner never writes that log. Kept
-	// only in this page: stuck (left for the member after the page twice did not match, until Torn's data plans something
-	// else for it), misses (mismatches in a row per target) and late (a press Torn did not answer in time, watched a minute).
+	// action log, which Torn's replies fill (presses by hand and other tabs' too); the runner never writes that log. Each
+	// press of the button makes at most one click on Torn's page (project lead's rule). Kept only in this page: stuck (left
+	// for the member after the page twice did not match, until Torn's data plans something else for it), misses (mismatches
+	// in a row per target) and late (a press Torn did not answer in time, watched a minute).
 	const stuck = new Map(), misses = new Map(), late = new Map();
 	const ROW_PX = 51; // Torn draws each target as a 51 px row of its virtual list
+	const TWIN_GAP = 5; // twins (alike targets) nearer than this many rows in Torn's list are told apart only when all are drawn
 	const ANSWER_MS = 10 * 1000; // a press Torn has not answered by then is "no answer"
 	const LATE_WATCH_MS = 60 * 1000; // a press Torn did not answer in time is still watched this long for its answer
 	// Torn's commit button title for each action.
@@ -819,10 +823,12 @@
 
 	// A planned action as it stands: its kind, its item and how many replies its target's log holds.
 	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
-	// The plan for now, from Torn's data: empty until Torn's first list. A stuck target is in Left for you instead, until
-	// Torn's data plans something else for it.
+	// The plan for now, from Torn's data: empty until Torn's first list, and while Torn's latest list has no targets. A
+	// stuck target is in Left for you instead, until Torn's data plans something else for it.
 	function planNow() {
-		if (!listSeen) return { queue: [], parked: [], burning: [], left: [], waiting: [], data: "no-list" };
+		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], data });
+		if (!listSeen) return none("no-list");
+		if (TornData.empty) return none("no-targets");
 		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items, order: order(), now: Date.now() });
 		for (const [subID, s] of stuck) {
 			const list = [p.queue, p.parked].find((l) => l.some((x) => x.subID === subID)), i = list ? list.findIndex((x) => x.subID === subID) : -1;
@@ -834,22 +840,24 @@
 	}
 
 	// A target's row, or null while Torn has not drawn it (Torn draws only the rows near the screen). Rows are matched by
-	// building and scenario; twins (alike in both) by Torn's list order when all are drawn, else by the row's own place
-	// in the list (index x 51 px), never by a guess.
+	// building and scenario; twins (alike in both) by Torn's list order when all are drawn. A dismissed or collected row
+	// leaves Torn's page before its next list, so the rows below can sit higher than that list says: only a twin well
+	// clear of the others is matched by its own place (index x 51 px); a nearer one waits until they are all drawn.
 	const rowKey = (r) => { const s = q(r, sel("scenario")); return text(s?.previousElementSibling) + "|" + text(s); };
 	const rowTop = (r) => Number(/translateY\((-?[\d.]+)px\)/.exec(r.style.transform)?.[1]);
 	function rowOf(subID) {
 		const t = TornData.targets.get(subID);
 		if (!t) return null;
-		const key = t.building + "|" + t.scenario, ids = [...TornData.targets.keys()];
+		const key = t.building + "|" + t.scenario, ids = [...TornData.targets.keys()], index = ids.indexOf(subID);
 		const twins = ids.filter((id) => { const x = TornData.targets.get(id); return x.building + "|" + x.scenario === key; });
 		const rows = qa(document, ".arson-root .virtual-item").filter((r) => rowKey(r) === key).sort((x, y) => rowTop(x) - rowTop(y));
 		if (twins.length === 1) return rows.length === 1 ? rows[0] : null;
 		if (rows.length === twins.length) return rows[twins.indexOf(subID)];
-		return rows.find((r) => rowTop(r) === ids.indexOf(subID) * ROW_PX) || null;
+		if (twins.some((id) => id !== subID && Math.abs(ids.indexOf(id) - index) < TWIN_GAP)) return null;
+		return rows.find((r) => rowTop(r) === index * ROW_PX) || null;
 	}
 	// Brings a target's row into the page and into view below the pinned bar. A row Torn has not drawn is scrolled to
-	// first, at its place down Torn's list; scrolling is not a game action.
+	// first, at its place down Torn's list. Scrolling is neither a click nor a game action.
 	async function bringRow(subID) {
 		if (!rowOf(subID)) {
 			const list = q(document, `.arson-root ${sel("virtualList")}`), index = [...TornData.targets.keys()].indexOf(subID);
@@ -862,11 +870,21 @@
 		row.scrollIntoView({ block: "center" });
 		return rowOf(subID);
 	}
+	// A row's item slot, and whether Torn's item picker is open for it (Torn draws the picker itself outside the row).
+	const slotOf = (row) => q(row, sel("itemButton"));
+	const expanded = (row) => slotOf(row)?.getAttribute("aria-expanded") === "true";
+	const openSlots = () => qa(document, `.arson-root ${sel("itemButton")}[aria-expanded="true"]`).length;
+	// What the next press on an action does, from the page as it is: open the row's item picker, choose the recipe's item
+	// in it, or press Torn's button (the only game action). A row Torn has not drawn is taken to start at its picker.
+	function stepOf(a, row = a.item ? rowOf(a.subID) : null) {
+		if (!a.item || (row && slotItem(row) === a.item)) return "press";
+		return row && expanded(row) ? "choose" : "open";
+	}
 
 	// Torn's late answer to a timed-out press, for the log.
 	const lateInfo = (note, entry) => ({ ended: "late", outcome: entry.result, ok: note.a.kind === "dismiss" || won(entry), ms: Math.round(monoNow() - note.at), building: note.building });
-	// Torn's late answer to this target's timed-out press, if it came while a click on the target was under way: that
-	// click counts it and presses nothing. Returns "late", or "" while there is none.
+	// Torn's late answer to this target's timed-out press, if it came while a press on the target was under way: that
+	// press counts it and clicks nothing. Returns "late", or "" while there is none.
 	function takeLate(subID, info) {
 		const note = late.get(subID);
 		if (!note?.entry) return "";
@@ -875,8 +893,9 @@
 		return "late";
 	}
 	// Torn's replies: the answer to the press under way, or the late answer to one that timed out (counted at once,
-	// unless a click on that target is under way). Every list and reply redraws the bar.
+	// unless a press on that target is under way). Every list (an empty one too) and reply redraws the bar.
 	TornData.on("list", () => { listSeen = true; Panel.refresh(); });
+	TornData.on("empty", () => { listSeen = true; Panel.refresh(); });
 	TornData.on("attempt", ({ subID, entry }) => {
 		const wait = Runner.wait, note = late.get(subID);
 		if (wait && wait.subID === subID && wait.crimeID === entry.crimeID) wait.done(entry);
@@ -890,10 +909,13 @@
 
 	// What the last-result line says after each result, and its colour (ok, warn, bad).
 	const SAID = {
+		opened: ["ok", (a, i) => `Opened items · ${i.building}`],
+		chosen: ["ok", (a, i) => `Chose ${a.item} · ${i.building}`],
 		success: ["ok", (a, i) => `Done: ${a.verb} · ${i.building}`],
 		fail: ["warn", (a, i) => `Failed: ${a.verb} · ${i.building}. Click to retry`],
 		busy: ["warn", () => "Still waiting for Torn's answer"],
 		mismatch: ["warn", (a, i) => `Page changed — Torn shows '${i.label}'. Click again`],
+		unseen: ["warn", () => "Can't bring this target into view"],
 		noanswer: ["warn", () => "No answer from Torn, click again"],
 		late: ["ok", (a, i) => i.ok ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
 		moved: ["warn", () => "This target moved on — click again"],
@@ -908,8 +930,8 @@
 
 	const Runner = {
 		busy: false, subID: null, wait: null,
-		// One member click in, at most one game action out: Torn's button for the target is pressed once, and only after
-		// it shows exactly the action and item the panel promised.
+		// One member press in, at most one click on Torn's page out (and so at most one game action), and only on exactly
+		// the target, item and action the panel promised.
 		async click(a) {
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
@@ -919,14 +941,14 @@
 			let result;
 			try {
 				result = await pressLock(() => {
-					// Torn's late answer to this target's last press may have come meanwhile: counted, nothing pressed.
+					// Torn's late answer to this target's last press may have come meanwhile: counted, nothing clicked.
 					const took = takeLate(a.subID, info);
 					if (took) return took;
-					// The plan may have moved on since the bar was drawn (a reply, another tab, a press by hand): only the promised press goes ahead.
+					// The plan may have moved on since the bar was drawn (a reply, another tab, a press by hand): only the promised action goes ahead.
 					const p = planNow(), now = [...p.queue, ...p.parked].find((x) => x.subID === a.subID);
 					if (!now || now.kind !== a.kind || now.itemID !== a.itemID) return "moved";
 					a = now;
-					return this.run(a, info);
+					return this.run(a, info, sig(a));
 				});
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
@@ -948,54 +970,75 @@
 				this.wait = { subID: a.subID, crimeID: a.crimeID, done: (entry) => { clearTimeout(timer); this.wait = null; resolve(entry); } };
 			});
 		},
-		async run(a, info) {
+		// One press: one click on Torn's page, the one the page needs next (stepOf). planned is the shared log's state the
+		// action was planned on.
+		async run(a, info, planned) {
 			if (!Gate.pass()) return "skipped";
 			const live = () => rowOf(a.subID);
 			// Torn's control for the action: its Dismiss beside a failed target's disabled button, else the commit button.
 			const button = (r) => r && q(r, a.kind === "dismiss" ? 'button[aria-label="Dismiss"]' : ".commit-button");
-			// Notes what Torn shows; the second mismatch in a row on the same planned action leaves the target to the member,
-			// until Torn's data plans something else for it.
-			const miss = () => {
-				const b = button(live()), title = text(b && q(b, sel("title"))), label = b?.getAttribute("aria-label") || "";
-				info.label = label || "nothing";
-				info.seen = `${title} / ${info.label}`;
+			// A press that found the page other than planned clicks nothing; the second in a row on the same planned action
+			// leaves the target to the member, until Torn's data plans something else for it.
+			const miss = (result, why) => {
 				const s = sig(a), m = misses.get(a.subID), n = m && m.sig === s ? m.n + 1 : 1;
 				misses.set(a.subID, { sig: s, n });
-				if (n >= 2) stuck.set(a.subID, { why: `Page didn't match (Torn shows '${info.seen}')`, sig: s });
-				return "mismatch";
+				if (n >= 2) stuck.set(a.subID, { why, sig: s });
+				return result;
 			};
-			// A target Torn took away meanwhile is not a mismatch: nothing is pressed and nothing is noted.
-			const gone = () => (live() ? miss() : "skipped");
-			if (!(await bringRow(a.subID))) return "skipped";
-			if (a.item && slotItem(live()) !== a.item) {
-				q(live(), sel("itemButton"))?.click(); // opening Torn's item picker is on-screen only, not a game action
-				const pick = await waitFor(() => qa(document, `${sel("itemCellWrap")} button`).find((b) => {
+			// Notes what Torn shows. A target Torn took away meanwhile is no mismatch: nothing is clicked and nothing is noted.
+			const mismatch = (shows) => {
+				if (!live()) return "skipped";
+				const b = button(live()), title = text(b && q(b, sel("title"))), label = b?.getAttribute("aria-label") || "";
+				info.label = shows || label || "nothing";
+				info.seen = shows || `${title} / ${info.label}`;
+				return miss("mismatch", `Page didn't match (Torn shows '${info.seen}')`);
+			};
+			const row = await bringRow(a.subID);
+			// Still in Torn's list but not drawn, even once scrolled to: noted like a mismatch.
+			if (!row) return TornData.targets.has(a.subID) ? miss("unseen", "Can't bring this target into view") : "skipped";
+			const step = stepOf(a, row);
+			if (step === "open") {
+				// Checked with no wait before the click: the same row, with its slot.
+				if (live() !== row || !slotOf(row)) return mismatch();
+				slotOf(row).click(); // opens Torn's item picker for this row: this press's one click, not a game action
+				return "opened";
+			}
+			if (step === "choose") {
+				// Torn draws its picker outside the row, so it is this row's only while no other row's slot is open too.
+				const picker = () => live() === row && expanded(row) && openSlots() === 1;
+				if (!picker()) return mismatch("another target's items");
+				const cell = await waitFor(() => qa(document, `${sel("itemCellWrap")} button`).find((b) => {
 					const label = b.getAttribute("aria-label") || "";
 					return label === a.item || label.startsWith(a.item + " ");
 				}), 1500);
-				info.picker = pick ? pick.getAttribute("aria-label") : "none";
-				if (!pick || pick.getAttribute("aria-disabled") === "true") return gone();
-				pick.click(); // choosing an item is on-screen only, not a game action
+				info.picker = cell ? cell.getAttribute("aria-label") : "none";
+				// Checked again with no wait before the click; an item Torn shows as unusable (none owned) is not clicked.
+				if (!cell?.isConnected || cell.getAttribute("aria-disabled") === "true") return mismatch();
+				if (!picker()) return mismatch("another target's items");
+				cell.click(); // chooses the item in this row's picker: this press's one click, not a game action
+				return "chosen";
 			}
 			const ready = (r) => {
 				const b = button(r);
 				return !!b && b.getAttribute("aria-disabled") !== "true" && !b.disabled && (a.kind === "dismiss" || text(q(b, sel("title"))) === TITLE[a.kind]) &&
 					(!a.item || slotItem(r) === a.item);
 			};
-			const row = await waitFor(() => { const r = live(); return ready(r) && r; }, 1500);
-			// Checked again with no wait before the press, so the press goes to exactly what was checked.
-			if (!row || live() !== row || !ready(row)) return gone();
-			// Torn's late answer may have come while the item was being chosen: still no press.
+			// Torn's button, ready; Torn's late answer to this target's last press stops the wait.
+			const found = await waitFor(() => { if (late.get(a.subID)?.entry) return true; const r = live(); return ready(r) && r; }, 1500);
 			const took = takeLate(a.subID, info);
 			if (took) return took;
+			// Checked again with no wait before the click: the same row and button, and the shared log as when the press was
+			// planned (a press by hand or in another tab since would make this one a step too many).
+			if (!found || live() !== found || !ready(found)) return mismatch();
+			if (sig(a) !== planned) return "moved";
 			// This press replaces any earlier one on the target: its late answer and mismatch run are no longer looked for.
 			late.delete(a.subID);
 			misses.delete(a.subID);
 			const at = monoNow(), reply = this.answer(a);
-			button(row).click(); // the click's one game action
+			button(found).click(); // the press's one click, and its one game action
 			const entry = await reply;
 			if (!entry) {
-				// Torn may still answer: watched for a minute, and the next click on this target looks too.
+				// Torn may still answer: watched for a minute, and the next press on this target looks too.
 				const note = { a, at, building: info.building };
 				late.set(a.subID, note);
 				setTimeout(() => { if (late.get(a.subID) === note) late.delete(a.subID); }, LATE_WATCH_MS);
@@ -1386,6 +1429,12 @@
 				box.addEventListener("keydown", (e) => {
 					if (e.repeat && e.target.matches(".rrc-go, .rrc-park")) e.preventDefault(); // a held key repeats clicks: never more than one action per press
 				});
+				// Torn closes its item picker on any mouseup outside it (its click-outside rule), so a press that will choose from
+				// the picker keeps its mouseup in the bar; every other press lets Torn close a picker as usual.
+				box.addEventListener("mouseup", (e) => {
+					const a = this.actionOf(e.target.closest?.("button"));
+					if (a && stepOf(a) === "choose") e.stopPropagation();
+				});
 				Object.assign(this, { box, html: "" });
 			}
 			if (this.box.nextElementSibling !== root) root.before(this.box); // right above the list, also after Torn redraws it
@@ -1428,8 +1477,12 @@
 				cell("Ready", String(p.queue.length), p.queue.length === 1 ? "target" : "targets")}</dl>`;
 			const picker = `<label class="rrc-pick rrc-trigger"><span class="rrc-trigger__text"><span class="rrc-trigger__over">Order</span><select class="rrc-order">${
 				ORDERS.map(([v, label]) => `<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></span>${icon("chevron", 14, "rrc-trigger__chev")}</label>`;
-			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go">${icon("flame", 16)}<span class="rrc-go__verb">${esc(a.verb)}</span>` +
-				`<span class="rrc-go__meta">${esc([t.building, a.sub, a.nerve + " nerve"].filter(Boolean).join(" · "))}</span></button>` :
+			// The main button says what its next press does on the page as it is: open the item picker, choose the item, or
+			// the action itself (the only press that costs nerve).
+			const step = a && stepOf(a), retry = a?.retry ? "Retry: " : "";
+			const verb = !a ? "" : step === "open" ? `${retry}Open items · ${a.item}` : step === "choose" ? `${retry}Choose ${a.item}` : a.verb;
+			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go">${icon("flame", 16)}<span class="rrc-go__verb">${esc(verb)}</span>` +
+				`<span class="rrc-go__meta">${esc([t.building, a.sub, step === "press" ? a.nerve + " nerve" : ""].filter(Boolean).join(" · "))}</span></button>` :
 				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled>${icon("timer", 16)}<span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></button>`;
 			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
 			const notice = (text) => `<li class="rrc-notice">${icon("warn", 12)}<span>${text}</span></li>`;
@@ -1437,6 +1490,7 @@
 			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect.
 			// The band says which.
 			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice("Can't read Torn's list in this browser — reload the page"));
+			else if (p.data === "no-targets") items.push(li("info", "<span>No arson targets right now</span>"));
 			else if (p.data !== "ok") {
 				const [what, state] = p.data === "no-recipes" ? ["Recipes", Recipes.state] : ["Prices", Materials.state];
 				items.push(state === "loading" ? li("timer", `<span>Loading ${what.toLowerCase()}…</span>`) : notice(`${what} unavailable — retrying`));
@@ -1448,8 +1502,9 @@
 			if (waiting.length) items.push(li("timer", `<span>Waiting on Torn: ${waiting.map((x) => esc(named(x.subID).building)).join(" · ")}</span>`, " rrc-waiting"));
 			p.parked.forEach((x, i) => {
 				const n = named(x.subID), when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(String(n.scenario).toLowerCase())?.actions.stokeTime || "later");
+				const press = { open: "Open items", choose: "Choose " + x.item }[stepOf(x)] || (x.kind === "dampen" ? "Dampen now" : "Stoke now");
 				items.push(li("flame", `<span>${esc(when)}: ${esc(n.building)} · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
-					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>`));
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}">${esc(press)}</button>`));
 			});
 			if (p.left.length) items.push(li("info", `<span>Left for you: ${p.left.length}</span><button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide" : "Show"}</button>`));
 			// A stuck target's Reset tries its step again.
@@ -1519,13 +1574,16 @@
 			}
 			this.refresh();
 		},
+		// The action a bar button presses: the main button the queue's first, a parked step's button its own.
+		actionOf(b) {
+			if (b?.matches(".rrc-go")) return this.plan?.queue[0] || null;
+			return b?.matches(".rrc-park") ? this.plan?.parked[Number(b.dataset.i)] || null : null;
+		},
 		onClick(e) {
 			const b = e.target.closest?.("button");
 			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
-			const p = this.plan;
 			// Left for you closes first: the click's own redraw shrinks the bar before the runner brings the row into view under it.
-			if (b.matches(".rrc-go")) { if (p?.queue[0]) { this.open = false; void Runner.click(p.queue[0]); } }
-			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) { this.open = false; void Runner.click(a); } }
+			if (b.matches(".rrc-go, .rrc-park")) { const a = this.actionOf(b); if (a) { this.open = false; void Runner.click(a); } }
 			else if (b.matches(".rrc-reset")) {
 				// A stuck target tries its step again: only this page's mismatch notes go.
 				const subID = Number(b.dataset.sub);
@@ -1559,7 +1617,7 @@
 			// Torn re-renders the list as it answers and the bar follows; the bar's and its settings sheet's own changes
 			// are ignored so it never feeds itself. The timer only redraws the bar.
 			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target) && !Panel.sheet?.contains(r.target))) later(); })
-				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
+				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "aria-expanded"] });
 			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
 			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.refresh(); }));
 			Panel.refresh();
