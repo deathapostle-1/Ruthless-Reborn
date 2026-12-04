@@ -543,13 +543,15 @@
 				const skip = (why) => left.push({ target: t, why });
 				const act = (rank, ppn, a) => rows.push({ rank, ppn, index, action: { target: t, resourceId: null, item: null, sub: "", step: null, retry: false, ...a } });
 				if (/too much damage/i.test(t.label)) return skip("Failed: too much damage. Abandon it yourself.");
-				if (state.stuck[t.key]) return skip(state.stuck[t.key]);
+				if (state.stuck[t.key]) return skip(state.stuck[t.key].why);
 				const recipe = Recipes.byName.get(t.scenario.toLowerCase());
 				const ppn = recipe && data === "ok" ? Arson.profitPerNerve(recipe) : 0;
 				// Collecting spends no items, so it needs no recipe, prices or floor; they only set its place in profit order.
 				if (t.title === "Collect" && !t.disabled) return act(0, ppn, { kind: "collect", verb: "Collect", title: "Collect", nerve: 2 });
 				if (t.title === "Collect") return void burning.push(t); // fire out, Torn not ready to pay: wait
 				if (data !== "ok") return; // held, never pressed, until recipes and prices are both in
+				// A lit fire with no count was lit outside this script: it is only watched, whatever its recipe or price says.
+				if ((t.title === "Stoke" || t.title === "Dampen") && state.progress[t.key] === undefined) return void burning.push(t);
 				if (!recipe) return skip("No recipe in the Ledger.");
 				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
 				const steps = Arson.recipeSteps(recipe);
@@ -564,7 +566,6 @@
 				// Shown as the Ledger shows it: rounded down to $100.
 				if (!started && ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve ($${(Math.floor(ppn / 100) / 10).toFixed(1)}k)`);
 				if (t.title === "Inquire") return act(2, ppn, { kind: "inquire", verb: "Inquire", title: "Inquire", nerve: 0 });
-				if ((t.title === "Stoke" || t.title === "Dampen") && state.progress[t.key] === undefined) return void burning.push(t);
 				// Out of an item holds back only the recipe step; the target can still be collected.
 				if (state.outOf[t.key]) return skip("Out of " + state.outOf[t.key]);
 				let done = state.progress[t.key] ?? 0;
@@ -593,9 +594,11 @@
 	// ---- runner ----
 	// Saved per target: progress = recipe steps done, failed = the step whose last try failed (it is retried).
 	// The rest lives only in this page, so a reload starts them afresh: outOf (a member who restocks gets the target
-	// back), stuck (left for the member after the page twice did not match), misses (mismatches in a row per key and
-	// step), late (a timed-out press's snapshot, per key and step) and dirty (keys whose last write did not stick).
+	// back), stuck (left for the member after the page twice did not match, until its row shows something else), misses
+	// (mismatches in a row per key and step), late (a timed-out press's snapshot, per key and step, looked at for a
+	// minute) and dirty (keys whose last write did not stick).
 	const outOf = {}, stuck = {}, misses = {}, late = {}, dirty = new Set();
+	const LATE_WATCH_MS = 60 * 1000; // a press Torn did not answer in time is still watched this long for its answer
 	function readCounts() {
 		let saved = null;
 		try { saved = JSON.parse(storeGet(PROGRESS_STORAGE)); } catch (e) {}
@@ -650,6 +653,12 @@
 		} else st.failed[key] = a.step;
 		saveCounts(key);
 	}
+	// Drops a target's counts and this page's notes on it (a late answer, out of an item, stuck, mismatches): it starts afresh.
+	function forget(key) {
+		const st = loadState();
+		for (const notes of [st.progress, st.failed, late, outOf, stuck, misses]) delete notes[key];
+		saveCounts(key);
+	}
 	// A target at Inquire has nothing in it. A count under its key was left by an earlier target that ended outside this
 	// script (collected or abandoned by hand, failed, expired) and would make this one look started, past the $5k floor.
 	function forgetInquired(targets) {
@@ -657,10 +666,20 @@
 		const st = loadState();
 		for (const t of targets) {
 			if (t.title !== "Inquire" || t.disabled || !(t.key in st.progress || t.key in st.failed)) continue;
-			delete st.progress[t.key];
-			delete st.failed[t.key];
-			delete late[t.key];
-			saveCounts(t.key);
+			// A twin row (same building and scenario) past Inquire may own the count.
+			if (targets.some((o) => o.key === t.key && o.title !== "Inquire")) continue;
+			// Only a count unchanged since this page loaded, adopted or wrote it: one another tab wrote since is newer than
+			// this page, whose row may be out of date. A dirty key's count is this page's own and newer than storage.
+			const stored = readCounts();
+			if (!dirty.has(t.key) && (stored.progress[t.key] !== st.progress[t.key] || stored.failed[t.key] !== st.failed[t.key])) continue;
+			forget(t.key);
+		}
+	}
+	// A stuck target comes back once its row shows something other than what it showed when it got stuck.
+	function unstick(targets) {
+		for (const key of Object.keys(stuck)) {
+			const rows = targets.filter((t) => t.key === key);
+			if (rows.length && !rows.some((t) => t.title + "|" + t.label === stuck[key].sig)) { delete stuck[key]; delete misses[key]; }
 		}
 	}
 	function readLog() {
@@ -692,16 +711,47 @@
 		return { row, nodes: new Set(list), count: list.length, last, newest: sig(last), label: q(row, ".commit-button")?.getAttribute("aria-label"), at: monoNow() };
 	};
 	// The result class (crimes-outcome-*) of the outcome Torn added after `before` was taken, or "" while there is none.
-	// The same row that still holds one of its old outcome elements: an element it did not have is the answer, or its
-	// own newest changing in place. A new row, or one whose old elements were all redrawn, re-draws old outcomes as new
-	// elements, so there only more outcomes, or a changed newest with none dropped, counts. A removed newest is no answer.
+	// The same row that still holds one of its old outcome elements: its newest is the answer if it is an element the row
+	// did not have, or its own newest changing in place; an older outcome redrawn is not. A new row, or one whose old
+	// elements were all redrawn, re-draws old outcomes as new elements, so there only more outcomes, or a changed newest
+	// with none dropped, counts. A removed newest is no answer.
 	function answerIn(row, before) {
 		const list = outcomes(row), newest = list[list.length - 1], changed = !!newest && sig(newest) !== before.newest;
 		const same = row === before.row && (!before.count || list.some((o) => before.nodes.has(o)));
-		const fresh = same ? list.filter((o) => !before.nodes.has(o)).pop() || (changed && newest === before.last && newest) :
+		const fresh = same ? (!before.nodes.has(newest) || (changed && newest === before.last)) && newest :
 			(list.length > before.count || (changed && list.length >= before.count)) && newest;
 		// Torn may draw an outcome before giving it its result class: until then there is no answer yet.
 		return (fresh && [...fresh.classList].find((c) => c.startsWith("crimes-outcome-"))) || "";
+	}
+	// The whole body, not only .arson-root, so a root Torn swaps out mid-wait is still seen; class too, for a result class
+	// given after the outcome is drawn.
+	const WATCH = { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "class"] };
+
+	// Counts Torn's answer to the press noted in late[key] if its row shows it now (the press's own wait had ended). It
+	// presses nothing, and drops the note as it counts, so an answer counts at most once.
+	function takeLate(key, info) {
+		const note = late[key], row = note && findRow(key), outcome = row ? answerIn(row, note.before) : "";
+		if (!outcome) return false;
+		adoptCounts(key); // another tab moved this target on meanwhile: its count stands and the note is dropped
+		if (late[key] !== note) return false;
+		delete late[key];
+		Object.assign(info, { ended: "late", outcome, ms: Math.round(monoNow() - note.before.at) });
+		settle(note.a, outcome === WIN ? "success" : "fail");
+		return true;
+	}
+	// After a press Torn did not answer within the wait, its answer is looked for in the background, with no click.
+	function watchLate(key) {
+		const note = late[key];
+		const stop = () => { watch.disconnect(); clearTimeout(limit); };
+		const check = () => {
+			if (late[key] !== note) return stop(); // a later press, Reset, the Inquire cleanup or another tab's count
+			if (Runner.key === key) return; // a click on this target is under way: it takes the answer itself before pressing
+			const info = {};
+			if (takeLate(key, info)) { stop(); Runner.record(note.a, "late", info); }
+		};
+		const watch = new MutationObserver(() => safe("late", check));
+		watch.observe(document.body, WATCH);
+		const limit = setTimeout(stop, LATE_WATCH_MS);
 	}
 
 	// Torn's answer to a press: success, fail or noanswer, read from whichever row carries the target's key.
@@ -728,10 +778,8 @@
 					grace = setTimeout(() => finish("success", "label"), 1500);
 				}
 			};
-			// The whole body, not only .arson-root, so a root Torn swaps out mid-wait is still seen; class too, for a
-			// result class given after the outcome is drawn.
 			const watch = new MutationObserver(() => safe("answer", check));
-			watch.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "class"] });
+			watch.observe(document.body, WATCH);
 			const limit = setTimeout(() => finish("noanswer", "timeout"), 10000);
 			safe("answer", check);
 		});
@@ -758,22 +806,31 @@
 		error: ["bad", () => "Something went wrong — see Copy log"],
 	};
 
+	// One press at a time across the member's tabs (Web Locks): a lock another tab holds is not waited for, the click is
+	// busy. TornPDA has no Web Locks and goes on without.
+	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "busy")) : fn();
+
 	const Runner = {
-		busy: false,
+		busy: false, key: null,
 		// One member click in, at most one game action out: the commit button is pressed once, and only
 		// after the row shows exactly the verb and item the panel promised.
 		async click(a) {
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
+			this.key = a.target.key;
 			Panel.say("Working…");
 			const info = {};
 			let result;
 			try {
-				// Another tab may have moved this target on: take its counts, and go ahead only if the press is still the promised one.
-				const now = adoptCounts(a.target.key) ? replan(a) : a;
-				if (now) { a = now; result = await this.run(a, info); } else result = "moved";
+				result = await pressLock(() => {
+					// Another tab may have moved this target on: take its counts, and go ahead only if the press is still the promised one.
+					const now = adoptCounts(a.target.key) ? replan(a) : a;
+					if (!now) return "moved";
+					a = now;
+					return this.run(a, info);
+				});
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
-			finally { this.busy = false; }
+			finally { this.busy = false; this.key = null; }
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
@@ -789,25 +846,17 @@
 			const t = a.target, live = () => findRow(t.key);
 			if (!Gate.pass() || !live()) return "skipped";
 			// A press that timed out on this step may have been answered since: count that answer and press nothing.
-			const prior = late[t.key];
-			if (prior && prior.step !== a.step) delete late[t.key];
-			else if (prior) {
-				const outcome = answerIn(live(), prior.before);
-				if (outcome) {
-					delete late[t.key];
-					Object.assign(info, { ended: "late", outcome, ms: Math.round(monoNow() - prior.before.at) });
-					settle(a, outcome === WIN ? "success" : "fail");
-					return "late";
-				}
-			}
-			// Notes what Torn shows; the second mismatch in a row on this key and step leaves the target to the member.
+			if (late[t.key]?.step !== a.step) delete late[t.key];
+			if (takeLate(t.key, info)) return "late";
+			// Notes what Torn shows; the second mismatch in a row on this key and step leaves the target to the member,
+			// until its row shows something else (unstick).
 			const miss = () => {
-				const r = live(), b = r && q(r, ".commit-button");
-				info.label = b?.getAttribute("aria-label") || "nothing";
-				info.seen = `${text(b && q(b, sel("title")))} / ${info.label}`;
+				const r = live(), b = r && q(r, ".commit-button"), title = text(b && q(b, sel("title"))), label = b?.getAttribute("aria-label") || "";
+				info.label = label || "nothing";
+				info.seen = `${title} / ${info.label}`;
 				const m = misses[t.key];
 				misses[t.key] = { step: a.step, n: m && m.step === a.step ? m.n + 1 : 1 };
-				if (misses[t.key].n >= 2) stuck[t.key] = `Page didn't match (Torn shows '${info.seen}')`;
+				if (misses[t.key].n >= 2) stuck[t.key] = { why: `Page didn't match (Torn shows '${info.seen}')`, sig: title + "|" + label };
 				return "mismatch";
 			};
 			live().scrollIntoView({ block: "center" });
@@ -830,6 +879,8 @@
 			const row = await waitFor(() => { const r = live(); return ready(r) && r; }, 1500);
 			// Checked again with no wait before the press, so the press goes to exactly what was checked.
 			if (!row || live() !== row || !ready(row)) return miss();
+			// The late answer may have come while the item was being chosen: still no press.
+			if (takeLate(t.key, info)) return "late";
 			const before = snapshot(row);
 			// This press replaces any earlier one on the key: its late answer and mismatch run are no longer looked for.
 			delete late[t.key];
@@ -837,8 +888,8 @@
 			q(row, ".commit-button").click(); // the click's one game action
 			const result = await awaitAnswer(a, before, info);
 			if (result === "noanswer") {
-				// Kept so the next click on this step can count an answer that came after the limit (recipe steps only).
-				if (a.step !== null) late[t.key] = { step: a.step, before };
+				// Torn may still answer: watched in the background, and the next click on this step looks too (recipe steps only).
+				if (a.step !== null) { late[t.key] = { step: a.step, before, a }; watchLate(t.key); }
 				return result;
 			}
 			settle(a, result);
@@ -903,8 +954,9 @@
 			let crime = null, root = null;
 			for (const c of CRIMES) if ((root = c.detect())) { crime = c; break; }
 			const pass = !!crime && Gate.pass();
-			const targets = pass ? crime.readTargets(root) : [];
-			if (pass) forgetInquired(targets);
+			const targets = crime ? crime.readTargets(root) : [];
+			// Kept tidy whenever the crime page is up, signed in or not.
+			if (crime) { forgetInquired(targets); unstick(targets); }
 			this.plan = pass ? crime.plan(targets, loadState(), order()) : null;
 			const a = this.plan?.queue[0] || null;
 			this.setAim(a?.target.el || null); // on the card: the row's own children would paint over its outline
@@ -985,7 +1037,7 @@
 					`<span class="rrc-grow"><b>${esc(x.target.building)}</b> · ${esc(x.verb)}${x.sub ? ` (${esc(x.sub)})` : ""}</span><button type="button" class="rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>${resetIfCounted(x.target)}`)).join("")}${
 					p.burning.map((t) => li("", '<span class="rrc-fire">•</span>', `<span class="rrc-grow">${esc(t.building)} · ${esc(t.scenario)}</span>${resetIfCounted(t)}`)).join("")}</ul>`;
 			}
-			h += `<h4>Left for you (${p.left.length})</h4><ul class="rrc-left">${p.left.map((x) => li("", "–", `<span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>`)).join("")}</ul>`;
+			h += `<h4>Left for you (${p.left.length})</h4><ul class="rrc-left">${p.left.map((x) => li("", "–", `<span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>${x.target.key in stuck ? reset(x.target) : ""}`)).join("")}</ul>`;
 			h += `<div class="rrc-foot">${a && a.kind !== "collect" && a.kind !== "inquire" ? reset(a.target, "Reset " + a.target.building) : ""}<button type="button" class="rrc-link rrc-copy">Copy log</button></div></div>`;
 			return h;
 		},
@@ -1017,11 +1069,7 @@
 			else if (b.matches(".rrc-reset")) {
 				const key = b.dataset.key;
 				if (!key || Runner.busy) return; // a press still waiting would write its own count over the reset
-				const st = loadState();
-				delete st.progress[key];
-				delete st.failed[key];
-				delete late[key]; // an old press's answer must not count for the restarted recipe
-				saveCounts(key);
+				forget(key); // an old press's answer must not count for the restarted recipe, and a stuck target comes back
 				this.say(`Reset: ${b.dataset.name} starts its recipe again`);
 			} else if (b.matches(".rrc-copy")) {
 				Promise.resolve().then(() => navigator.clipboard.writeText(readLog().map((x) => JSON.stringify(x)).join("\n")))
@@ -1047,7 +1095,7 @@
 				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
 			window.addEventListener("resize", later);
 			// Back on this tab: another tab may have moved targets on meanwhile.
-			document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { adoptCounts(); Panel.refresh(); } });
+			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") { adoptCounts(); Panel.refresh(); } }));
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
 			void Recipes.load().then(() => Panel.refresh());
