@@ -685,9 +685,10 @@
 			return out;
 		},
 
-		// The Ledger's profit per nerve (average payout, the server's market prices, tools free, optional items left out),
-		// plus any nerve the Ledger does not count (Breach).
-		profitPerNerve(recipe, extraNerve = 0) {
+		// The Ledger's figures for a recipe: its material cost (the server's market prices, tools free, optional items left
+		// out), its nerve (10, and 5 per item placed, planted, stoked or dampened, plus any nerve the Ledger does not count:
+		// Breach) and its profit per nerve on the average payout.
+		sums(recipe, extraNerve = 0) {
 			const a = recipe.actions;
 			const used = (kind) => (a[kind] || []).filter((i) => !i.optional);
 			let items = 0, cost = 0;
@@ -698,8 +699,12 @@
 					if (!m?.isTool) cost += i.qty * (m?.price ?? 0);
 				}
 			}
-			return ((recipe.payoutMin + recipe.payoutMax) / 2 - cost) / (10 + items * 5 + extraNerve);
+			const nerve = 10 + items * 5 + extraNerve;
+			return { cost, nerve, ppn: ((recipe.payoutMin + recipe.payoutMax) / 2 - cost) / nerve };
 		},
+		profitPerNerve(recipe, extraNerve = 0) { return Arson.sums(recipe, extraNerve).ppn; },
+		// A target's figures as the planner counts them: Breach's nerve once Torn offers it. The rows and the pop-up show these.
+		sumsFor(t, recipe) { return Arson.sums(recipe, t.actions?.find((x) => x.crimeID === ACTION.breach)?.nerve || 0); },
 
 		// 1.2.0. Pure: Torn's targets (TornData.targets, in Torn's list order), each target's action log and Torn's item
 		// stock (TornData.items) in, the next game action per target out. data says whether recipes and prices are in. Each
@@ -717,7 +722,7 @@
 				const later = () => void (fire ? burning : waiting).push({ subID });
 				const recipe = recipes.get(String(t.scenario).toLowerCase());
 				const breach = offered(ACTION.breach), inquire = offered(ACTION.inquire), plant = offered(ACTION.plant), collect = offered(ACTION.collect);
-				const ppn = recipe && data === "ok" ? Arson.profitPerNerve(recipe, breach ? breach.nerve : 0) : 0;
+				const ppn = recipe && data === "ok" ? Arson.sumsFor(t, recipe).ppn : 0;
 				// A try that failed is pressed again, marked as a retry.
 				const act = (rank, kind, crimeID, nerve, verb, more) => {
 					const retry = !!last && last.crimeID === crimeID && !won(last);
@@ -1062,6 +1067,311 @@
 		},
 	};
 
+	// ---- ledger ----
+	// The Arsonist's Ledger's display features, which RR Crimes draws itself so a member needs one script: a stripe and a value
+	// pill on each target's row, a recipe pop-up, building stats and material stats in Torn's item picker, each with the
+	// Ledger's display toggle. A row is coloured by the planner's own figure (Arson.sumsFor) and found by subID (rowOf), never
+	// from row text alone. Only RR's own elements are added, and none of them clicks Torn's page or stands over its controls.
+	// The Ledger's building and material data, its bands and colours and its stripe, pill and pop-up are copied from it under
+	// this licence:
+	/*
+	MIT License
+
+	Copyright (c) Yukio [906148] — Torn Arsonist's Ledger (https://greasyfork.org/en/scripts/580005)
+
+	Permission is hereby granted, free of charge, to any person obtaining a copy
+	of this software and associated documentation files (the "Software"), to deal
+	in the Software without restriction, including without limitation the rights
+	to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+	copies of the Software, and to permit persons to whom the Software is
+	furnished to do so, subject to the following conditions:
+
+	The above copyright notice and this permission notice shall be included in all
+	copies or substantial portions of the Software.
+
+	THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+	IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+	FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+	AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+	LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+	OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+	SOFTWARE.
+	*/
+	// The Ledger's buildings: [response time in seconds, flammability 1-5, rurality 1-5, urgency 1-6]; 0, -1 or null where it has none.
+	const BUILDINGS = {
+		"Bazaar": [60, 4, 2, 4], "Beach Hut": [120, 5, 3, 1], "Firework Store": [60, -1, 2, null], "Fishing Hut": [480, 5, 5, 1],
+		"Forgery Workshop": [480, 3, 5, 1], "Hunting Lodge": [480, 4, 5, 1], "Lifeguard Hut": [120, 4, 3, 2],
+		"Mobile Home": [120, 4, 3, 2], "Restroom": [120, 1, 3, 6], "Self Storage Container": [240, 3, 4, 1], "Shack": [240, 5, 4, 1],
+		"Tool Shed": [120, 5, 3, 1], "Yurt": [120, 5, 3, 1], "Adult Store": [60, 3, 2, 5], "Apartment": [30, 3, 1, 5],
+		"Arcade": [60, 4, 2, 4], "Barbershop": [60, 2, 2, 6], "Bookies": [30, 4, 1, 5], "Bordello": [120, 4, 3, 2],
+		"Bungalow": [120, 3, 3, 2], "Cafe": [120, 4, 3, 2], "Candle Shop": [60, 5, 2, 3], "Chiropractors Office": [60, 2, 2, 6],
+		"Cleaning Agency": [120, 3, 3, 2], "Clock Tower": [30, 4, 1, 5], "Clothing Store": [30, 4, 1, 5],
+		"Community Center": [30, 4, 1, 5], "Cottage": [240, 4, 4, 1], "Cyber Cafe": [30, 2, 1, 6], "Dental Surgery": [60, -1, 2, null],
+		"Detective Agency": [60, 3, 2, 5], "Diner": [240, 3, 4, 1], "Drugs Lab": [120, 4, 3, 2], "Flower Shop": [60, 3, 2, 5],
+		"Funeral Parlor": [120, 4, 3, 2], "Game Shop": [60, 2, 2, 6], "Gas Station": [60, 5, 2, 3], "Hair Salon": [60, 2, 2, 6],
+		"Hardware Store": [120, 4, 3, 2], "Homeless Camp": [60, 4, 2, 4], "Jewelry Store": [60, 3, 2, 5], "Lingerie Store": [60, 3, 2, 5],
+		"Liquor Store": [60, 4, 2, 4], "Loanshark Office": [60, 3, 2, 5], "Mechanic Shop": [120, 4, 3, 2], "Music Store": [60, 3, 2, 5],
+		"Pharmacy": [60, 3, 2, 5], "Police Safehouse": [60, 3, 2, 5], "Printing Store": [60, 5, 2, 3], "Suburban Home": [120, 3, 3, 2],
+		"Tattoo Parlor": [60, 4, 2, 4], "Toy Shop": [60, 4, 2, 4], "Travel Agent": [30, 3, 1, 5], "Art Gallery": [60, 4, 2, 4],
+		"Bank": [30, 2, 1, 6], "Barn": [0, -1, -1, null], "Bowling Alley": [30, 4, 1, 5], "Car Showroom": [60, 4, 2, 4],
+		"Car Wash": [120, 2, 3, 4], "Cinema": [30, 5, 1, 5], "Distillery": [240, 5, 4, 1], "Farmhouse": [480, 4, 5, 1],
+		"Fire Station": [60, 1, 2, 6], "Furniture Store": [120, 5, 3, 1], "Grocery Store": [60, 3, 2, 5], "Gym": [30, 2, 1, 6],
+		"Laboratory": [480, 3, 5, 1], "Lakehouse": [240, 3, 4, 1], "Law Firm": [60, 3, 2, 5], "Library": [120, 5, 3, 1],
+		"Medical Center": [60, 3, 2, 5], "Motorcycle Club": [240, 4, 4, 1], "Newspaper Office": [30, 4, 1, 5], "Nightclub": [30, 4, 1, 5],
+		"Office Block": [30, 3, 1, 5], "Penthouse": [30, 3, 1, 5], "Pest Control Hub": [60, 4, 2, 4], "Police Station": [30, 3, 1, 5],
+		"Private Security": [60, 2, 2, 6], "Pub": [60, 4, 2, 4], "Recording Studio": [240, 4, 4, 1], "Restaurant": [30, 4, 1, 5],
+		"Strip Club": [30, 3, 1, 5], "Subway": [60, 3, 2, 5], "Townhouse": [60, 3, 2, 5], "Ad Agency": [30, 3, 1, 5],
+		"Arms Warehouse": [240, 5, 4, 1], "Bus Terminal": [30, 2, 1, 6], "Chemical Plant": [480, 5, 5, 1], "Church": [120, 4, 3, 2],
+		"College": [60, 3, 2, 5], "Fertilizer Plant": [480, 5, 5, 1], "Hotel": [60, 4, 2, 4], "Luxury Villa": [240, 3, 4, 1],
+		"Manor House": [240, 3, 4, 1], "Paper Mill": [240, 5, 4, 1], "Post Office": [60, 4, 2, 4], "Raceway": [60, 5, 2, 3],
+		"Ranch": [480, 4, 5, 1], "Recycling Facility": [240, 5, 4, 1], "Slaughterhouse": [240, 2, 4, 1], "Supermarket": [60, 4, 2, 4],
+		"Theater": [60, 5, 2, 3], "Warehouse": [240, 4, 4, 1], "Aircraft Hangar": [480, 5, 5, 1], "Casino": [30, 4, 1, 5],
+		"Castle": [480, 2, 5, 1], "Cruise Line": [30, 4, 1, 5], "Data Center": [480, 1, 5, 1], "Electrical Substation": [240, 1, 4, 4],
+		"Factory": [240, 4, 4, 1], "Foundry": [240, 2, 4, 1], "Hospital": [30, 3, 1, 5], "Palace": [480, 3, 5, 1],
+		"Shopping Mall": [30, 4, 1, 5], "Sports Arena": [30, 4, 1, 5], "TV Studio": [60, 3, 2, 5], "Waste Facility": [480, 5, 5, 1]
+	};
+	// The Ledger's building stats: [display setting, title, description, icon, place in BUILDINGS, top of its scale (0: a time)].
+	const BUILDING_STATS = [
+		["responseTime", "Response time", "How long firefighters take to arrive once dispatched.", "timer", 0, 0],
+		["flammability", "Flammability", "How fast the fire's intensity scales, and its max destruction speed.", "flame", 1, 5],
+		["rurality", "Rurality", "How isolated the location is — drives dispatch delay and response time.", "pin", 2, 5],
+		["urgency", "Urgency", "How fast the danger alert escalates through response tiers.", "siren", 3, 6],
+	];
+	// The Ledger's arson information, 0 to 10: accelerants' intensity, momentum, suspicion and ignition and stoking risk;
+	// igniters' suspicion. Dampeners have advice only, so the picker shows nothing for them.
+	const MATERIAL_INFO = {
+		gasoline: { intensity: 1.5, momentum: 6, suspicion: 9, ignitionRisk: 1, stokingRisk: 7,
+			advice: "Cheap but risky when stoking. High suspicion and high stoking risk." },
+		diesel: { intensity: 2, momentum: 5, suspicion: 7, ignitionRisk: 0, stokingRisk: 1,
+			advice: "Lowers crit-rate on ignition, increases visibility. Best combined with solids." },
+		kerosene: { intensity: 2, momentum: 10, suspicion: 3, ignitionRisk: 1, stokingRisk: 3,
+			advice: "Great as starter, insurance jobs, and small fires. Increases momentum in single area." },
+		potassium_nitrate: { intensity: 10, momentum: 6, suspicion: 3, ignitionRisk: 3, stokingRisk: 1,
+			advice: "Best for stoking, excellent for <3 zone targets. Increases intensity by 25% of current intensity in single area." },
+		magnesium: { intensity: 8, momentum: 6, suspicion: 10, ignitionRisk: 3, stokingRisk: 4,
+			advice: "Best as starter, useful when low rurality. Halves dampening effectiveness and intensity decay from firefighters. Increases visibility." },
+		thermite: { intensity: 7, momentum: 4, suspicion: 7, ignitionRisk: 3, stokingRisk: 7,
+			advice: "Best as starter for total destruction. Multiplies damage rate for each use." },
+		oxygen: { intensity: 6, momentum: 2, suspicion: 1, ignitionRisk: 2, stokingRisk: 1,
+			advice: "Terrible starter, excellent for stoking 4-5 zone targets. Increases intensity by 25% of current in all areas." },
+		methane: { intensity: 4, momentum: 1, suspicion: -3, ignitionRisk: 2, stokingRisk: 3,
+			advice: "Excellent spread for large targets. Lowers accumulated suspicion." },
+		hydrogen: { intensity: 4, momentum: 1, suspicion: 1, ignitionRisk: 2, stokingRisk: 3,
+			advice: "Best used for 3-5 zone targets, and when paired with one solid & one liquid. Averages intensity and momentum across all areas." },
+		lighter: { suspicion: 1, advice: "Great for fine-tuning and low suspicion jobs. Provides very small increase in intensity (+2.5%) and momentum. Crit rate depends on accelerants used." },
+		molotov: { suspicion: 6, advice: "Great for spreading fires. Moderately high intensity (+17.5%) and momentum to area with lowest intensity based on the main zone momentum. Fixed crit rate." },
+		flamethrower: { suspicion: 8, advice: "High intensity/momentum randomly across areas with high visibility." },
+	};
+	// The Ledger's material stats: [display setting and key, label, title, good when high, description].
+	const MATERIAL_STATS = [
+		["intensity", "INT", "Intensity", true, "How fiercely the fire burns in the main area. Drives the destruction rate, but pushes dispatch speed and crit-failure risk up when stoking or dampening a hot fire."],
+		["momentum", "MOM", "Momentum", true, "Unburned fuel pooling on the property. Feeds future intensity gain, but stoking while momentum is already high risks a severe accident."],
+		["suspicion", "SUS", "Suspicion", false, "How obvious this arson material is. Most accelerants raise it, only Methane actively lowers it. Matters most for Insurance Claim and Accidental Cause jobs."],
+		["ignitionRisk", "IGN", "Ignition Risk", false, "Likelihood of a critical failure when this material is used to start the fire."],
+		["stokingRisk", "STK", "Stoking Risk", false, "Likelihood of a critical failure or accident when this material is used to stoke an already-burning fire."],
+	];
+	const BAND_COLOR = { negative: "#f66", low: "#fa0", good: "#3c9", excellent: "#c9f", unknown: "#666" };
+	const PILL = { negative: "-", low: "$", good: "$$", excellent: "$$$", unknown: "?" };
+	const MATERIAL_COLOR = { gasoline: "#d4694b", diesel: "#d7ce45", kerosene: "#5fa1e5", potassium_nitrate: "#aa9988", magnesium: "#c9c9c9",
+		thermite: "#aba872", oxygen: "#799f71", methane: "#6095c5", hydrogen: "#a49707" };
+	// The Ledger's bands, the same for every member: a loss, up to $5k, up to $10k and over $10k per nerve.
+	const bandOf = (ppn) => ppn <= 0 ? "negative" : ppn <= PROFIT_FLOOR ? "low" : ppn <= 10000 ? "good" : "excellent";
+	// The Ledger's formats: an item's cost, a payout, a response time.
+	const cost$ = (n) => n >= 1e9 ? `$${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `$${(n / 1e3).toFixed(1)}k` : `$${n}`;
+	const payout$ = (n) => `$${(n / 1e3).toFixed(0)}k`;
+	const time = (s) => s < 60 ? s + "s" : +(s / 60).toFixed(1) + "m";
+
+	// The Ledger's Visuals toggles with its defaults, in the gear's Display section: display only, kept in this browser.
+	// [heading, [setting, label, on at first, the setting it sits under]].
+	const DISPLAY_STORAGE = "rr_crimes_display_v1";
+	const DISPLAY = [
+		["Recipe pop-up", [["scenarioName", "Scenario name", true], ["optionalBadges", "\"optional\" badges", true], ["stack", "Each item on its own line", true],
+			["prices", "Item prices", true], ["icons", "Item pictures", false], ["colours", "Coloured fuel names", false]]],
+		["Rows", [["stripeLeft", "Stripe on the left", false], ["building", "Building stats", false], ["responseTime", "Response time", true, "building"],
+			["flammability", "Flammability", true, "building"], ["rurality", "Rurality", true, "building"], ["urgency", "Urgency", true, "building"]]],
+		["Item picker", [["materials", "Material stats", false], ["intensity", "Intensity", true, "materials"], ["momentum", "Momentum", true, "materials"],
+			["suspicion", "Suspicion", true, "materials"], ["ignitionRisk", "Ignition risk", true, "materials"], ["stokingRisk", "Stoking risk", true, "materials"]]],
+	];
+	function display() {
+		let saved = null;
+		try { saved = JSON.parse(storeGet(DISPLAY_STORAGE)); } catch (e) {}
+		return Object.fromEntries(DISPLAY.flatMap(([, rows]) => rows).map(([k, , on]) => [k, typeof saved?.[k] === "boolean" ? saved[k] : on]));
+	}
+
+	// A building's stats the member shows: [stat, value].
+	const buildingStats = (name, d) => !d.building || !BUILDINGS[name] ? [] :
+		BUILDING_STATS.filter((s) => d[s[0]] && BUILDINGS[name][s[4]] > 0).map((s) => [s, BUILDINGS[name][s[4]]]);
+	const chip = ([[, , , name, , top], v]) => `<span class="rrc-bchip">${icon(name, 12)}${top ? v : time(v)}</span>`;
+	// One material stat as the Ledger draws it: its label, ten segments filled to its value, and the value.
+	const meter = ([, label, title, good, about], v) => {
+		const n = Math.round(Math.min(10, Math.max(0, v)));
+		return `<span class="rrc-matstat" data-good="${good ? 1 : 0}" title="${esc(`${title} ${v}: ${about}`)}"><b>${label}</b>` +
+			`<span class="rrc-seg">${'<i class="on"></i>'.repeat(n)}${"<i></i>".repeat(10 - n)}</span><em>${v}</em></span>`;
+	};
+	// One recipe item as the Ledger lists it: picture, quantity and name (coloured for a fuel), cost, "optional".
+	const recipeItem = (i, d) => {
+		const m = Materials.byId.get(i.resourceId), cost = m && !m.isTool ? i.qty * m.price : 0, colour = d.colours && MATERIAL_COLOR[i.resourceId];
+		return `<span>${d.icons && m ? `<img class="rrc-tip__img" src="/images/items/${m.tornId}/medium.png" alt="">` : ""}` +
+			`<span${i.optional ? ' class="rrc-tip__opt"' : ""}${colour ? ` style="color: ${colour}"` : ""}>${i.qty}× ${esc(m?.name ?? i.resourceId)}</span>` +
+			`${d.prices && cost > 0 ? `<span class="rrc-tip__cost"> (${cost$(cost)})</span>` : ""}${i.optional && d.optionalBadges ? '<span class="rrc-tip__badge">optional</span>' : ""}</span>`;
+	};
+	// The pop-up for a target: why the button leaves it (if it does), the Ledger's recipe card with the button's figures,
+	// the building's stats and where it all comes from.
+	function recipeCard(t, { why, recipe, sums }, d) {
+		const out = why ? [`<p class="rrc-tip__why">${icon("warn", 12)}<span>Left for you: ${esc(why)}</span></p>`] : [];
+		if (!recipe) out.push(`<p class="rrc-tip__name">This scenario isn't covered by Arsonist's Ledger yet — no scenario data available.</p>`);
+		else {
+			const a = recipe.actions, pay = recipe.payoutMax > recipe.payoutMin ? `${payout$(recipe.payoutMin)}–${payout$(recipe.payoutMax)}` : payout$(recipe.payoutMin);
+			if (d.scenarioName) out.push(`<p class="rrc-tip__name">${esc(recipe.scenarioName)}</p>`);
+			out.push(`<p class="rrc-tip__head">Per nerve <b${sums ? ` data-band="${bandOf(sums.ppn)}"` : ""}>${sums ? usdK(sums.ppn) : "—"}</b>${recipe.needsVerification ? '<span class="rrc-tip__badge">unconfirmed</span>' : ""}</p>`,
+				`<dl class="rrc-tip__stats">${[["Payout", pay], ["Cost", sums ? `~$${(sums.cost / 1e3).toFixed(1)}k` : "—"], ["Nerve", sums ? sums.nerve : "—"]]
+					.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`,
+				`<dl class="rrc-tip__steps">${[["Evidence", a.evidence], ["Place", a.place], ["Ignite", a.ignite?.length ? a.ignite : [{ resourceId: "lighter", qty: 1 }]],
+					["Stoke", a.stoke, a.stokeTime], ["Dampen", a.dampen, a.dampenTime]].filter(([, items]) => items?.length).map(([label, items, when]) =>
+					`<div><dt>${label}${typeof when === "string" ? `<span class="rrc-tip__badge">${esc(when)}</span>` : ""}</dt><dd>${items.map((i) => recipeItem(i, d)).join(d.stack ? "<br>" : ", ")}</dd></div>`).join("")}</dl>`);
+			if (typeof recipe.notes === "string") out.push(`<p class="rrc-tip__notes">${esc(recipe.notes)}</p>`);
+		}
+		const stats = buildingStats(t.building, d);
+		if (stats.length) out.push(`<dl class="rrc-tip__building">${stats.map(([[, title, about, , , top], v]) =>
+			`<div><dt>${title}</dt><dd>${top ? `${v} of ${top}` : time(v)}</dd><dd class="rrc-tip__about">${esc(about)}</dd></div>`).join("")}</dl>`);
+		out.push(`<p class="rrc-tip__src">Recipe and data: Torn Arsonist's Ledger by Yukio [906148]</p>`);
+		return out.join("");
+	}
+	// RR's element of class cls directly in a Torn element, with these data attributes and this content. Written only when they
+	// change, so a pass that changes nothing writes nothing; no data takes it away.
+	function own(parent, cls, data, html = "") {
+		const old = parent && q(parent, `:scope > .${cls}`), sig = data && JSON.stringify(data) + html;
+		if (!parent || !data) return void old?.remove();
+		if (old?.dataset.sig === sig) return;
+		let e = old;
+		if (!e) { e = parent.appendChild(el("span", "rrc " + cls)); e.setAttribute("aria-hidden", "true"); }
+		Object.assign(e.dataset, data, { sig });
+		e.innerHTML = html;
+	}
+
+	const Ledger = {
+		tip: null, at: null, pinned: false,
+		// What a target's row shows: a target the button leaves is neutral, its pop-up saying why (a row never looks good while
+		// the button skips it); every other one is in its recipe's band.
+		look(t, plan) {
+			const why = plan.left.find((x) => x.subID === t.subID)?.why || null, recipe = Recipes.byName.get(String(t.scenario).toLowerCase()) || null;
+			const sums = recipe && Arson.recipeSteps(recipe).every((s) => s.item !== null) ? Arson.sumsFor(t, recipe) : null;
+			return { why, recipe, sums, band: why || !sums ? "unknown" : bandOf(sums.ppn) };
+		},
+		// Each drawn row's stripe, pill and building stats for the bar's plan, and the material stats in Torn's item picker; none
+		// until the plan is in. A row whose target is not certain (rowOf: an alike twin) gets none rather than another's.
+		decorate(plan) {
+			const d = display(), ok = plan?.data === "ok", rows = new Map();
+			if (ok) for (const t of TornData.targets.values()) { const row = rowOf(t.subID); if (row) rows.set(row, t); }
+			for (const row of qa(document, ".arson-root .virtual-item")) {
+				const card = q(row, ".crime-option-sections"), t = rows.get(row), look = t && this.look(t, plan);
+				if (!card) continue;
+				// The Ledger's building stats sit on the row's picture on the desktop layout; the phone's rows have no room.
+				const picture = q(card, ".crime-image"), stats = look && !q(card, sel("buildingAndResponderIcons")) ? buildingStats(t.building, d) : [];
+				own(card, "rrc-stripe", look && { sub: t.subID, band: look.band, side: d.stripeLeft ? "left" : "right" });
+				own(q(card, sel("fireMeter")) || picture, "rrc-pill", look && { sub: t.subID, band: look.band }, look && PILL[look.band]);
+				own(picture, "rrc-bstats", stats.length > 0 && { sub: t.subID }, stats.map(chip).join(""));
+			}
+			this.pickers(ok && d.materials ? MATERIAL_STATS.filter(([k]) => d[k]) : []);
+			if (this.at && !this.at.isConnected) this.hide();
+		},
+		// The material stats beside each item in Torn's picker (its picture names the item): RR's own strip after Torn's cell,
+		// never over it, so every click and mouse-up on a cell stays Torn's.
+		pickers(shown) {
+			const byTorn = new Map([...Materials.byId.values()].map((m) => [m.tornId, m.id]));
+			for (const cell of qa(document, `${sel("itemSelector")} ${sel("itemCellWrap")}`)) {
+				const img = q(cell, "img"), id = /\/images\/items\/(\d+)\//.exec(`${img?.getAttribute("src")} ${img?.getAttribute("srcset")}`)?.[1];
+				const info = MATERIAL_INFO[byTorn.get(Number(id))], html = info ? shown.filter(([k]) => k in info).map((s) => meter(s, info[s[0]])).join("") : "";
+				const old = cell.nextElementSibling?.classList.contains("rrc-matstats") ? cell.nextElementSibling : null;
+				if (!html) { old?.remove(); continue; }
+				if (old?.dataset.sig === html) continue;
+				const strip = old || el("div", "rrc rrc-matstats");
+				if (!old) cell.after(strip);
+				Object.assign(strip, { title: info.advice, innerHTML: html });
+				strip.dataset.sig = html;
+			}
+		},
+		// The pop-up: on hover of RR's own pill or stripe, or a tap on it (phone). A tap is RR's alone: Torn's page never sees it.
+		listen() {
+			const mark = (e) => e.target.closest?.(".rrc-pill, .rrc-stripe");
+			document.addEventListener("mouseover", (e) => { const m = mark(e); if (m && m !== this.at) safe("tip", () => this.show(m)); });
+			document.addEventListener("mouseout", (e) => { const m = mark(e); if (m && m === this.at && !this.pinned && !m.contains(e.relatedTarget)) this.hide(); });
+			document.addEventListener("click", (e) => {
+				const m = mark(e);
+				if (!m) { if (this.pinned && !this.tip?.contains(e.target)) this.hide(); return; }
+				e.stopPropagation();
+				if (this.pinned && this.at === m) this.hide();
+				else safe("tip", () => { this.show(m); this.pinned = this.at === m; });
+			}, true);
+			addEventListener("scroll", () => this.at && this.place(), { capture: true, passive: true });
+		},
+		show(m) {
+			const t = TornData.targets.get(Number(m.dataset.sub)), plan = Panel.plan;
+			if (!t || plan?.data !== "ok") return;
+			if (!this.tip) {
+				this.tip = Object.assign(el("div", "rrc rrc-tip"), { id: "rrc-tip", hidden: true });
+				this.tip.setAttribute("role", "tooltip");
+				document.body.appendChild(this.tip);
+			}
+			this.tip.innerHTML = recipeCard(t, this.look(t, plan), display());
+			Object.assign(this, { at: m, pinned: false });
+			this.tip.hidden = false;
+			this.place();
+		},
+		// Above its pill or stripe (below when there is no room), kept on screen.
+		place() {
+			if (!this.at?.isConnected) return this.hide();
+			const r = this.at.getBoundingClientRect(), w = this.tip.offsetWidth, h = this.tip.offsetHeight;
+			this.tip.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + "px";
+			this.tip.style.top = (r.top - h - 6 >= 8 ? r.top - h - 6 : Math.max(8, Math.min(innerHeight - h - 8, r.bottom + 6))) + "px";
+		},
+		hide() {
+			if (this.tip) this.tip.hidden = true;
+			Object.assign(this, { at: null, pinned: false });
+		},
+	};
+
+	// The Ledger's look on Crest's tokens. Torn's row, fire meter and picture become positioning boxes, as the Ledger makes them.
+	const LEDGER_CSS = `
+		.arson-root .crime-option-sections { position: relative; }
+		.arson-root [class*="fireMeter___"], .arson-root .crime-image { position: relative !important; }
+		${Object.entries(BAND_COLOR).map(([band, c]) => `.rrc[data-band="${band}"], .rrc [data-band="${band}"] { --rrc-band: ${c}; }`).join("\n\t\t")}
+		.rrc.rrc-stripe { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: 5px; background: var(--rrc-band); cursor: help; }
+		.rrc.rrc-stripe[data-side="left"] { right: auto; left: 0; }
+		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; padding: 2px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 10px; font-weight: 700; line-height: 1; letter-spacing: .04em; white-space: nowrap; cursor: help; user-select: none; }
+		.rrc.rrc-bstats { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 10; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 2px; padding: 2px; pointer-events: none; }
+		.rrc .rrc-bchip { display: inline-flex; align-items: center; gap: 2px; padding: 1px 3px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); font-size: 10px; line-height: 1; white-space: nowrap; }
+		.rrc.rrc-matstats { display: flex; flex-direction: column; gap: 1px; align-self: stretch; padding: 0 10px; }
+		.rrc .rrc-matstat { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 4px; font: 700 9px/1 monospace; letter-spacing: .05em; color: var(--rrc-muted); }
+		.rrc .rrc-matstat[data-good="1"] { --rrc-band: ${BAND_COLOR.good}; }
+		.rrc .rrc-matstat[data-good="0"] { --rrc-band: ${BAND_COLOR.negative}; }
+		.rrc .rrc-seg { display: flex; gap: 1px; }
+		.rrc .rrc-seg i { width: 3px; height: 3px; border-radius: 1px; background: var(--rrc-line); }
+		.rrc .rrc-seg i.on { background: var(--rrc-band); }
+		.rrc .rrc-matstat em { display: none; font-style: normal; color: var(--rrc-band); }
+		@media (max-width: 780px) { .rrc .rrc-seg { display: none; } .rrc .rrc-matstat em { display: block; } }
+		.rrc.rrc-tip { position: fixed; z-index: 999998; width: max-content; max-width: min(300px, calc(100vw - 16px)); padding: 8px 10px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface); box-shadow: var(--rrc-shadow); }
+		.rrc .rrc-tip__why { display: flex; gap: 4px; margin-bottom: 6px; font-weight: 700; color: var(--rrc-close); }
+		.rrc .rrc-tip__why .rrc-icon { flex: none; margin-top: 2px; }
+		.rrc .rrc-tip__name { margin-bottom: 2px; color: var(--rrc-muted); }
+		.rrc .rrc-tip__head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 14px; }
+		.rrc .rrc-tip__head b { color: var(--rrc-band, var(--rrc-text)); }
+		.rrc .rrc-tip__stats { display: flex; gap: 10px; margin-bottom: 4px; padding-bottom: 6px; border-bottom: 1px solid var(--rrc-line); }
+		.rrc .rrc-tip__stats dt { font-size: 10px; letter-spacing: .03em; text-transform: uppercase; color: var(--rrc-muted); }
+		.rrc .rrc-tip__steps > div { display: flex; gap: 6px; margin: 2px 0; }
+		.rrc .rrc-tip__steps dt { min-width: 56px; color: var(--rrc-muted); }
+		.rrc .rrc-tip__badge { margin-left: 4px; padding: 0 2px; border-radius: 2px; background: var(--rrc-text); color: var(--rrc-surface); font-size: 9px; }
+		.rrc .rrc-tip__opt { text-decoration: underline wavy var(--rrc-muted); text-underline-offset: 1px; text-decoration-thickness: 1px; }
+		.rrc .rrc-tip__cost { font-size: 10px; color: var(--rrc-muted); }
+		.rrc .rrc-tip__img { display: inline-block; width: 12px; height: 12px; margin-right: 3px; border-radius: 2px; vertical-align: -2px; object-fit: cover; }
+		.rrc .rrc-tip__notes { margin-top: 5px; font-style: italic; color: var(--rrc-muted); }
+		.rrc .rrc-tip__building { display: grid; gap: 4px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--rrc-line); }
+		.rrc .rrc-tip__building > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
+		.rrc .rrc-tip__building dd { font-weight: 700; }
+		.rrc .rrc-tip__building .rrc-tip__about { grid-column: 1 / -1; font-size: 10px; font-weight: 400; color: var(--rrc-muted); }
+		.rrc .rrc-tip__src { margin-top: 6px; font-size: 10px; color: var(--rrc-muted); }
+	`;
+
 	// ---- panel ----
 	let booted = false; // set by Boot; until then (and in the node suite) the bar stays out of the page
 	const CREST_FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&display=swap";
@@ -1081,6 +1391,8 @@
 		info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
 		warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
 		flame: '<path d="M12 3c.8 3 4.5 4.6 4.5 9a4.5 4.5 0 0 1-9 0c0-2.2 1.1-3.4 2.2-4.4 0 1.6 1 2.6 2.1 2.6 0-2.7-1-4.6.2-7.2z"/>',
+		pin: '<path d="M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z"/><circle cx="12" cy="10" r="2"/>',
+		siren: '<path d="M7 18v-6a5 5 0 0 1 10 0v6"/><path d="M5 18h14v3H5z"/><path d="M12 2v2M4 6l1.5 1.5M20 6l-1.5 1.5"/>',
 	};
 	const icon = (name, size = 14, cls = "") => `<svg class="rrc-icon${cls ? " " + cls : ""}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
 	const skull = (size) => `<img class="rrc-skull" src="${SKULL}" width="${size}" height="${size}" alt="" draggable="false">`;
@@ -1343,15 +1655,19 @@
 		.rrc .rrc-keyuse__text { font-size: 11px; line-height: 1.45; color: var(--rrc-muted); }
 		@media (prefers-reduced-motion: reduce) { .rrc *, .rrc *::before, .rrc *::after { transition: none !important; } }
 	`;
-	// RR Crimes' own parts, on the same tokens: the sticky host, the Order picker (a native select dressed as Crest's
-	// trigger), the main button, the band's lists and the aim outline on Torn's card.
+	// RR Crimes' own parts, on the same tokens: the sticky host, the Order menu (Crest's trigger and radio pop-up), the main
+	// button, the band's lists, the gear's Display section and the aim outline on Torn's card.
 	const BAR_CSS = `
 		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
 		.rrc .rrc-target { max-width: 280px; }
 		.rrc .rrc-target .rrc-sub { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-		.rrc .rrc-order { min-width: 0; margin: 0 -18px 0 0; padding: 0 18px 0 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 12.5px; font-weight: 700; line-height: 1.25; appearance: none; cursor: pointer; }
 		.rrc .rrc-pick .rrc-trigger__text { flex: 1 1 auto; }
-		.rrc .rrc-pick .rrc-trigger__chev { pointer-events: none; }
+		.rrc .rrc-order .rrc-trigger__value { max-width: none; }
+		.rrc .rrc-order .rrc-pop__row { grid-template-columns: minmax(0, 1fr) 14px; }
+		.rrc .rrc-display__head { margin: 12px 0 0; font-size: 11px; font-weight: 700; color: var(--rrc-muted); }
+		.rrc .rrc-display__head:first-child { margin-top: 0; }
+		.rrc .rrc-setting--sub { padding-left: 16px; }
+		.rrc .rrc-setting--sub .rrc-setting__name { font-weight: 400; }
 		.rrc .rrc-go { flex: 0 1 auto; justify-content: flex-start; gap: 10px; height: 44px; min-width: 260px; padding: 0 16px; font-size: 15px; font-weight: 800; }
 		.rrc .rrc-go > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
 		.rrc .rrc-go__verb { flex: 0 1 auto; }
@@ -1371,6 +1687,7 @@
 			.rrc .rrc-target { display: none; }
 			.rrc .rrc-controls { grid-template-columns: minmax(0, 1fr) auto; }
 			.rrc .rrc-go { grid-column: 1 / -1; order: -1; min-width: 0; }
+			.rrc .rrc-order__trigger { width: 100%; }
 		}
 		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -3px; }
 	`;
@@ -1379,7 +1696,7 @@
 	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
 
 	const Panel = {
-		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false,
+		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, pyro: false,
 		refresh() { if (booted) safe("panel", () => this.draw()); },
 		draw() {
 			let crime = null, root = null;
@@ -1393,19 +1710,24 @@
 				Object.assign(this, { plan: null, box: null, html: "" });
 			} else {
 				const box = this.mount(root);
+				this.pyro = !!document.querySelector('[class*="pyro-"]'); // the Arsonist's Ledger's own markup: it is still running
 				const html = pass ? this.body(a, plan) : this.gated();
 				// Taken only with the HTML built from it, so a throw while building leaves the button and what it presses as they were.
 				this.plan = plan;
 				if (html !== this.html) { // unchanged: leave the DOM alone
-					const focused = document.activeElement?.matches?.("#rrc-bar .rrc-go");
+					// Keyboard users keep their place: on the button they press over and over, or in the Order menu.
+					const f = box.contains(document.activeElement) ? document.activeElement : null;
+					const keep = f && (f.matches(".rrc-order input") ? `.rrc-order input[value="${f.value}"]` : [".rrc-go", ".rrc-order__trigger"].find((s) => f.matches(s)));
 					box.innerHTML = this.html = html;
-					if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
+					if (keep) q(box, keep)?.focus();
 				}
+				box.toggleAttribute("data-pop-open", this.orderOpen); // the open menu over Torn's list
 			}
 			// On the card, while Torn draws its row: the row's own children would paint over its outline.
 			const row = a && rowOf(a.subID);
 			this.setAim(row ? q(row, ".crime-option-sections") : null);
 			this.drawSheet();
+			safe("ledger", () => Ledger.decorate(this.plan));
 		},
 		setAim(card) {
 			if (card === this.aim && (!card || card.classList.contains("rrc-aim"))) return;
@@ -1418,7 +1740,7 @@
 			if (!document.getElementById("rrc-style")) {
 				const style = el("style");
 				style.id = "rrc-style";
-				style.textContent = CREST_CSS + BAR_CSS;
+				style.textContent = CREST_CSS + BAR_CSS + LEDGER_CSS;
 				document.head.appendChild(style);
 				const font = el("link");
 				Object.assign(font, { id: "rrc-font", rel: "stylesheet", href: CREST_FONT_URL });
@@ -1429,14 +1751,19 @@
 				box.id = "rrc-bar";
 				box.addEventListener("click", (e) => this.onClick(e));
 				// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses the key field).
-				box.addEventListener("mousedown", (e) => { if (e.target.closest?.(".rrc-gear")) { e.preventDefault(); safe("settings", () => this.openSettings()); } });
-				box.addEventListener("change", (e) => {
-					if (!e.target.matches(".rrc-order")) return;
-					storeSet(ORDER_STORAGE, e.target.value);
-					this.refresh();
+				box.addEventListener("mousedown", (e) => {
+					if (!e.target.closest?.(".rrc-gear")) return;
+					e.preventDefault();
+					Runner.opened = null; // as onClick does for every button but the presses
+					safe("settings", () => this.openSettings());
 				});
 				box.addEventListener("keydown", (e) => {
 					if (e.repeat && e.target.matches(".rrc-go, .rrc-park")) e.preventDefault(); // a held key repeats clicks: never more than one action per press
+					// In the Order menu the arrows move between options without choosing one; Enter (or Space, natively) chooses.
+					if (!e.target.matches(".rrc-order input")) return;
+					const all = qa(box, ".rrc-order input"), step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+					if (step) { e.preventDefault(); all[(all.indexOf(e.target) + step + all.length) % all.length].focus(); }
+					else if (e.key === "Enter") { e.preventDefault(); this.pickOrder(e.target.value); }
 				});
 				// Torn closes its item picker on any mouseup outside it (its click-outside rule), so a press that will choose from
 				// the picker keeps its mouseup in the bar; every other press lets Torn close a picker as usual.
@@ -1476,7 +1803,7 @@
 			// Recipe steps done: the target's successful Place, Ignite, Stoke and Dampen replies.
 			const done = a ? ActionLog.get(a.subID).filter((e) => STEP_KINDS.some((k) => ACTION[k] === e.crimeID) && won(e)).length : 0;
 			const at = !a ? 0 : a.kind === "collect" ? total : STEP_KINDS.includes(a.kind) ? done + 1 : 0;
-			const ppn = recipe && p.data === "ok" ? Arson.profitPerNerve(recipe) : null;
+			const ppn = recipe && p.data === "ok" ? Arson.sumsFor(t, recipe).ppn : null; // the planner's figure, as the rows show
 			const cell = (label, value, sub = "", cls = "", title = "") => `<div class="rrc-cell${cls}"${title ? ` title="${esc(title)}"` : ""}><dt class="rrc-label">${label}</dt>` +
 				`<dd class="rrc-value"><b>${esc(value)}</b><span class="rrc-sub">${esc(sub)}</span></dd></div>`;
 			const readouts = `<dl class="rrc-readouts">${
@@ -1484,8 +1811,14 @@
 				cell("Step", a && steps.length ? `${at} of ${total}` : "—", a ? a.kind : "")}${
 				cell("Profit", ppn === null ? "—" : usdK(ppn), ppn === null ? "" : "per nerve")}${
 				cell("Ready", String(p.queue.length), p.queue.length === 1 ? "target" : "targets")}</dl>`;
-			const picker = `<label class="rrc-pick rrc-trigger"><span class="rrc-trigger__text"><span class="rrc-trigger__over">Order</span><select class="rrc-order">${
-				ORDERS.map(([v, label]) => `<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></span>${icon("chevron", 14, "rrc-trigger__chev")}</label>`;
+			// Order: Attack Advisor's trigger and radio pop-up, open while orderOpen (so a redraw keeps it as it was).
+			const picker = `<div class="rrc-pick rrc-order"><span class="rrc-vh" id="rrc-order-label">Order</span>` +
+				`<button type="button" class="rrc-trigger rrc-order__trigger" aria-controls="rrc-order-pop" aria-expanded="${this.orderOpen}" aria-labelledby="rrc-order-label rrc-order-value">` +
+				`<span class="rrc-trigger__text"><span class="rrc-trigger__over" aria-hidden="true">Order</span><span class="rrc-trigger__value" id="rrc-order-value">${
+					ORDERS.find(([v]) => v === o)[1]}</span></span>${icon("chevron", 14, "rrc-trigger__chev")}</button>` +
+				`<div class="rrc-pop" id="rrc-order-pop" role="radiogroup" aria-labelledby="rrc-order-label"${this.orderOpen ? "" : " hidden"}>${ORDERS.map(([v, label]) =>
+					`<label class="rrc-pop__row"><input type="radio" name="rrc-order" value="${v}"${v === o ? " checked" : ""}><span class="rrc-pop__text">` +
+					`<span class="rrc-pop__name">${label}</span></span>${icon("check", 14, "rrc-pop__check")}</label>`).join("")}</div></div>`;
 			// The main button says what its next press does on the page as it is: open the item picker, choose the item, or
 			// the action itself (the only press that costs nerve).
 			const step = a && stepOf(a), retry = a?.retry ? "Retry: " : "";
@@ -1496,6 +1829,8 @@
 			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
 			const notice = (text) => `<li class="rrc-notice">${icon("warn", 12)}<span>${text}</span></li>`;
 			const items = [];
+			// RR Crimes draws the Ledger's features itself: two scripts would draw them twice.
+			if (this.pyro) items.push(notice("Arsonist's Ledger detected — RR Crimes includes its features; please switch the Ledger off"));
 			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect.
 			// The band says which.
 			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice("Can't read Torn's list in this browser — reload the page"));
@@ -1537,6 +1872,10 @@
 				`<p class="rrc-key__status" id="rrc-key-status" role="status"></p><label class="rrc-key__label" for="rrc-key">Torn API key</label>` +
 				`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
 				`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div></section>` +
+				// The Ledger's display toggles; a setting under another shows while that one is on.
+				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">Display</h3><div>${DISPLAY.map(([head, rows]) => `<p class="rrc-display__head">${head}</p>` +
+					rows.map(([k, label, , under]) => `<div class="rrc-setting${under ? " rrc-setting--sub" : ""}"${under ? ` data-under="${under}"` : ""}><span class="rrc-setting__name" id="rrc-d-${k}">${esc(label)}</span>` +
+						`<button type="button" class="rrc-switch" role="switch" aria-checked="false" aria-labelledby="rrc-d-${k}" data-display="${k}"><span></span></button></div>`).join("")).join("")}</div></section>` +
 				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">This page</h3><div class="rrc-key__actions">` +
 				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button></div>` +
 				`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea></section>` +
@@ -1570,6 +1909,21 @@
 			const say = this.note || (state === "nokey" ? "No API key set. Ruthless Reborn members only: paste your Torn API key (Public Access)." : text);
 			if (status.textContent !== say) status.textContent = say;
 			status.dataset.state = this.note ? (/^(Could not|Keys are)/.test(this.note) ? "bad" : "wait") : { ok: "ok", denied: "bad", unavailable: "bad", verifying: "wait" }[state] || "";
+			const d = display();
+			for (const b of qa(this.sheet, "[data-display]")) b.setAttribute("aria-checked", String(d[b.dataset.display]));
+			for (const r of qa(this.sheet, "[data-under]")) r.hidden = !d[r.dataset.under];
+		},
+		// The Order menu opens on its chosen option and closes back to its trigger. A choice ends the picker run the last
+		// press opened, as every bar button but the presses does.
+		setOrderOpen(open) {
+			this.orderOpen = open;
+			this.refresh();
+			q(this.box, open ? ".rrc-order input:checked" : ".rrc-order__trigger")?.focus();
+		},
+		pickOrder(value) {
+			storeSet(ORDER_STORAGE, value);
+			Runner.opened = null;
+			this.setOrderOpen(false);
 		},
 		async save() {
 			const value = (this.sheet && q(this.sheet, ".rrc-key__input"))?.value.trim() || "";
@@ -1589,10 +1943,22 @@
 			return b?.matches(".rrc-park") ? this.plan?.parked[Number(b.dataset.i)] || null : null;
 		},
 		onClick(e) {
+			if (!e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
+			if (e.target.matches?.(".rrc-order input")) return this.pickOrder(e.target.value); // an Order option, clicked or Space
 			const b = e.target.closest?.("button");
-			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
+			if (!b) return;
+			// Any other button ends the picker run the last press opened: Torn closing that picker meanwhile (its click-outside
+			// rule) is the member's doing, not a miss.
+			if (!b.matches(".rrc-go, .rrc-park")) Runner.opened = null;
 			// Left for you closes first: the click's own redraw shrinks the bar before the runner brings the row into view under it.
 			if (b.matches(".rrc-go, .rrc-park")) { const a = this.actionOf(b); if (a) { this.open = false; void Runner.click(a, b.dataset.step); } }
+			else if (b.matches(".rrc-order__trigger")) this.setOrderOpen(!this.orderOpen);
+			else if (b.matches("[data-display]")) {
+				const d = display();
+				d[b.dataset.display] = !d[b.dataset.display];
+				storeSet(DISPLAY_STORAGE, JSON.stringify(d));
+				this.refresh();
+			}
 			else if (b.matches(".rrc-reset")) {
 				// A stuck target tries its step again: only this page's mismatch notes go.
 				const subID = Number(b.dataset.sub);
@@ -1623,10 +1989,19 @@
 			storeDelete("rr_crimes_progress_v1");
 			let timer = null;
 			const later = () => { if (!timer) timer = setTimeout(() => { timer = null; Panel.refresh(); }, 150); };
-			// Torn re-renders the list as it answers and the bar follows; the bar's and its settings sheet's own changes
-			// are ignored so it never feeds itself. The timer only redraws the bar.
-			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target) && !Panel.sheet?.contains(r.target))) later(); })
-				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "aria-expanded"] });
+			// Torn re-renders the list as it answers and the bar follows; the bar's, its settings sheet's and the pop-up's own
+			// changes are ignored so it never feeds itself. The timer only redraws the bar. Rows Torn has just drawn get their
+			// stripe and pill at once, before they are painted (a pass that changes nothing writes nothing).
+			new MutationObserver((records) => {
+				if (!records.some((r) => !Panel.box?.contains(r.target) && !Panel.sheet?.contains(r.target) && !Ledger.tip?.contains(r.target))) return;
+				later();
+				safe("ledger", () => Ledger.decorate(Panel.plan));
+			}).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "aria-expanded"] });
+			Ledger.listen();
+			// The Order menu closes on a click outside it (a click inside may have redrawn the bar: its old menu is still an
+			// ancestor), and on Escape, back to its trigger.
+			document.addEventListener("click", (e) => { if (Panel.orderOpen && !e.target.closest?.(".rrc-order")) { Panel.orderOpen = false; Panel.refresh(); } });
+			document.addEventListener("keydown", (e) => { if (Panel.orderOpen && e.key === "Escape") Panel.setOrderOpen(false); });
 			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
 			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.refresh(); }));
 			Panel.refresh();
