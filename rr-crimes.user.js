@@ -1009,7 +1009,7 @@
 		.rrc .rrc-pop { position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; display: flex; flex-direction: column; width: max-content; min-width: 220px; max-width: min(320px, calc(100cqw - 16px)); margin: 0; padding: 4px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--rrc-accent) 35%, transparent), var(--rrc-shadow); }
 		.rrc .rrc-pop__row { position: relative; display: grid; grid-template-columns: 16px minmax(0, 1fr) 14px; align-items: center; gap: 8px; min-height: 40px; margin: 0; padding: 4px 8px; border-radius: 4px; color: var(--rrc-text); font-weight: 400; cursor: pointer; }
 		.rrc .rrc-pop__row:hover { background: var(--rrc-surface-2); }
-		.rrc .rrc-pop__row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+		.rrc .rrc-pop__row input { position: absolute; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 		.rrc .rrc-pop__row:has(input:focus-visible) { outline: 2px solid var(--rrc-accent); outline-offset: -2px; }
 		.rrc .rrc-pop__icon { color: var(--rrc-muted); }
 		.rrc .rrc-pop__text { display: flex; flex-direction: column; min-width: 0; }
