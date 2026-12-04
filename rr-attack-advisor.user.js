@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RR Attack Advisor
 // @namespace    txm.fastattack
-// @version      4.3.0
+// @version      4.3.1
 // @description  Attack Page QOL Changes & RR War Condition Integration
 // @author       TXM [1712536]
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/main/rr-attack-advisor.user.js
@@ -57,7 +57,7 @@
 
     const COMPACT_WIDTH = 1000;                             // Torn drops to the single-panel layout at/below this
 
-    const VERSION = '4.3.0';                                // keep in step with @version above
+    const VERSION = '4.3.1';                                // keep in step with @version above
 
     // Cross-origin auth traffic uses GM_xmlhttpRequest or TornPDA's native bridge.
     const TORN_API = 'https://api.torn.com/v2';
@@ -414,7 +414,7 @@
         .rra .rra-pop { position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; display: flex; flex-direction: column; width: max-content; min-width: 220px; max-width: min(320px, calc(100cqw - 16px)); margin: 0; padding: 4px; border: 1px solid var(--rra-line); border-radius: 6px; background: var(--rra-surface); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--rra-accent) 35%, transparent), var(--rra-shadow); }
         .rra .rra-pop__row { position: relative; display: grid; grid-template-columns: 16px minmax(0, 1fr) 14px; align-items: center; gap: 8px; min-height: 40px; margin: 0; padding: 4px 8px; border-radius: 4px; color: var(--rra-text); font-weight: 400; cursor: pointer; }
         .rra .rra-pop__row:hover { background: var(--rra-surface-2); }
-        .rra .rra-pop__row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+        .rra .rra-pop__row input { position: absolute; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
         .rra .rra-pop__row:has(input:focus-visible) { outline: 2px solid var(--rra-accent); outline-offset: -2px; }
         .rra .rra-pop__icon { color: var(--rra-muted); }
         .rra .rra-pop__text { display: flex; flex-direction: column; min-width: 0; }
