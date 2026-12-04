@@ -906,57 +906,323 @@
 	};
 
 	// ---- panel ----
-	let booted = false; // set by Boot; until then (and in the node suite) the panel stays out of the page
+	let booted = false; // set by Boot; until then (and in the node suite) the bar stays out of the page
 	const CREST_FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&display=swap";
-	const SIDE_ROOM_PX = 360; // the side panel is 320 px plus margins; with less room beside the list it would cover it
-	const ORDERS = [["stage", "Collect → carry on → new"], ["profit", "Most profitable first"], ["list", "Top to bottom"]];
+	const ORDERS = [["stage", "Collect first"], ["profit", "Most profit first"], ["list", "Top to bottom"]];
 	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
 	const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-	const where = (a) => `${a.target.building} · ${a.target.scenario}${a.sub ? " · " + a.sub : ""}`;
-	const P = "#rrc-panel";
-	const STYLE = `
-	${P}{position:fixed;z-index:99999;right:24px;top:96px;width:320px;max-height:calc(100vh - 120px);overflow:auto;box-sizing:border-box;font:12px/1.35 'Bricolage Grotesque', system-ui, -apple-system, 'Segoe UI', sans-serif;color:#e8e6e1;background:#17191c;border:1px solid #33363a;border-radius:8px;box-shadow:0 8px 30px #0009;text-align:left}
-	${P} *{box-sizing:border-box}
-	${P} button,${P} select,${P} input{font:inherit;letter-spacing:normal;text-transform:none;line-height:1.35}
-	${P} .rrc-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #33363a;background:#1d2023}
-	${P} .rrc-hd b{color:#d4b56c;letter-spacing:.04em}
-	${P} .rrc-order{max-width:190px;padding:2px 4px;background:#24272b;color:#e8e6e1;border:1px solid #3a3d42;border-radius:4px}
-	${P} .rrc-go{display:block;width:calc(100% - 20px);margin:10px;padding:12px;border:2px solid #C9A95C;border-radius:8px;background:#2a2417;color:#fff;text-align:left;cursor:pointer}
-	${P} .rrc-go:hover{background:#3a321e}${P} .rrc-go:active{transform:translateY(1px)}
-	${P} .rrc-go:focus-visible,${P} .rrc-park:focus-visible{outline:2px solid #fff;outline-offset:2px}
-	${P} .rrc-go.rrc-idle{border-color:#63666c;background:#202326;cursor:default}
-	${P} .rrc-v{display:block;font-size:17px;font-weight:800}
-	${P} .rrc-w{display:block;margin-top:2px;color:#d4b56c}
-	${P} .rrc-n{float:right;margin-left:8px;font-size:11px;font-weight:700;color:#a8a59d}
-	${P} .rrc-bar{display:flex;align-items:center;gap:8px;margin:0 10px 8px}
-	${P} .rrc-last{flex:1;min-height:16px;font-weight:700;color:#e8e6e1}${P} .rrc-last.rrc-ok{color:#4cc38a}${P} .rrc-last.rrc-warn{color:#f0913e}${P} .rrc-last.rrc-bad{color:#f06a5f}
-	${P} .rrc-toggle,${P} .rrc-link{padding:4px 0;background:none;border:0;color:#d4b56c;text-decoration:underline;cursor:pointer}
-	${P} h4{margin:8px 10px 4px;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#a8a59d}
-	${P} ol,${P} ul{margin:0 10px 8px;padding:0;list-style:none}
-	${P} li{display:flex;align-items:center;gap:6px;margin:0;padding:3px 0;border-bottom:1px dashed #2a2d31}
-	${P} .rrc-k{width:14px;flex:none;text-align:center}
-	${P} li.rrc-done{color:#8d8a83}${P} li.rrc-done .rrc-k{color:#4cc38a}
-	${P} li.rrc-now{color:#fff;font-weight:700}${P} li.rrc-now .rrc-k{color:#d4b56c}
-	${P} .rrc-tag{margin-left:4px;padding:0 4px;border-radius:3px;font-size:10px;font-weight:400;background:#3a2a12;color:#f0913e}
-	${P} .rrc-fire{color:#f0913e}${P} .rrc-grow{flex:1}
-	${P} .rrc-park{flex:none;padding:3px 8px;border:1px solid #C9A95C;border-radius:4px;background:#2a2417;color:#fff;cursor:pointer}
-	${P} .rrc-left li{color:#a8a59d}${P} .rrc-left b{color:#e8e6e1}
-	${P} .rrc-foot{display:flex;gap:14px;margin:4px 10px 10px}
-	${P} .rrc-signin{padding:10px}
-	${P} .rrc-lbl{display:block;margin-bottom:6px;color:#d4b56c;font-weight:700}
-	${P} .rrc-keyrow{display:flex;gap:6px}
-	${P} .rrc-key{flex:1;min-width:0;padding:6px 8px;background:#24272b;color:#e8e6e1;border:1px solid #3a3d42;border-radius:4px}
-	${P} .rrc-save{padding:6px 12px;border:1px solid #C9A95C;border-radius:4px;background:#2a2417;color:#fff;cursor:pointer}
-	${P} .rrc-status{margin:6px 0 0;color:#a8a59d}
-	${P}:not(.rrc-compact) .rrc-toggle{display:none}
-	${P}.rrc-compact{top:auto;bottom:64px;right:8px;width:min(440px,calc(100vw - 16px));max-height:calc(100vh - 80px)}
-	${P}.rrc-compact:not(.rrc-open) .rrc-hd,${P}.rrc-compact:not(.rrc-open) .rrc-more{display:none}
-	${P}.rrc-compact .rrc-go{margin:8px 10px}
-	.rrc-aim{outline:3px solid #C9A95C !important;outline-offset:-3px}
+	// Crest display, as Attack Advisor draws it: the faction skull (64px webp) and the stroke icons the bar and sheet use.
+	const SKULL = 'data:image/webp;base64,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';
+	const ICONS = {
+		timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2"/><path d="M9 2h6"/>',
+		settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+		close: '<path d="M6 6l12 12M18 6L6 18"/>',
+		chevron: '<path d="M6 9l6 6 6-6"/>',
+		check: '<path d="M5 12l5 5 9-10"/>',
+		lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+		key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2 2"/>',
+		info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+		warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
+		flame: '<path d="M12 3c.8 3 4.5 4.6 4.5 9a4.5 4.5 0 0 1-9 0c0-2.2 1.1-3.4 2.2-4.4 0 1.6 1 2.6 2.1 2.6 0-2.7-1-4.6.2-7.2z"/>',
+	};
+	const icon = (name, size = 14, cls = "") => `<svg class="rrc-icon${cls ? " " + cls : ""}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
+	const skull = (size) => `<img class="rrc-skull" src="${SKULL}" width="${size}" height="${size}" alt="" draggable="false">`;
+
+	// Attack Advisor's CREST_CSS (rr-attack-advisor.user.js), copied with rra → rrc and txm-fa-bar → rrc-host, so the bar
+	// has its tokens, sizes and light/dark rules (Torn's body.dark-mode). Rules for Attack Advisor's own parts stay unused.
+	const CREST_CSS = `
+		.rrc, [data-txm-warn], [data-txm-disarm] { --rrc-font: 'Bricolage Grotesque', system-ui, -apple-system, 'Segoe UI', sans-serif; --rrc-primary: #029E7A; --rrc-accent: #C9A95C; }
+		body.dark-mode :is(.rrc, [data-txm-warn], [data-txm-disarm]) { --rrc-surface: #1b1c1e; --rrc-surface-2: #232427; --rrc-sunken: #141516; --rrc-line: #33363a; --rrc-text: #eceae4; --rrc-muted: #a8a59d; --rrc-primary-fg: #2fc29d; --rrc-on-primary: #04211a; --rrc-accent-fg: #d4b56c; --rrc-ok: #4cc38a; --rrc-close: #f0913e; --rrc-below: #f06a5f; --rrc-none: #9a9ca1; --rrc-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+		body:not(.dark-mode) :is(.rrc, [data-txm-warn], [data-txm-disarm]) { --rrc-surface: #ffffff; --rrc-surface-2: #f6f4ef; --rrc-sunken: #eeebe4; --rrc-line: #dcd8ce; --rrc-text: #1c1d1f; --rrc-muted: #5e5b54; --rrc-primary-fg: #026e56; --rrc-on-primary: #04211a; --rrc-accent-fg: #7f6427; --rrc-ok: #11704f; --rrc-close: #a14a07; --rrc-below: #b42318; --rrc-none: #63666c; --rrc-shadow: 0 12px 32px rgba(20, 20, 20, .16); }
+		body.dark-mode .rrc { color-scheme: dark; }
+		body:not(.dark-mode) .rrc { color-scheme: light; }
+
+		.rrc { box-sizing: border-box; font-family: var(--rrc-font); font-size: 12px; line-height: 1.35; color: var(--rrc-text); text-align: left; letter-spacing: normal; text-transform: none; font-weight: 400; -webkit-font-smoothing: antialiased; }
+		.rrc *, .rrc *::before, .rrc *::after { box-sizing: border-box; }
+		.rrc :is(button, input) { font: inherit; color: inherit; margin: 0; letter-spacing: inherit; }
+		.rrc button { cursor: pointer; }
+		.rrc button:disabled { cursor: default; }
+		.rrc :is(p, h2, h3, ul, dl, dt, dd) { margin: 0; padding: 0; }
+		.rrc ul { list-style: none; }
+		.rrc img { display: block; max-width: none; }
+		.rrc [hidden] { display: none !important; }
+		.rrc :focus-visible { outline: 2px solid var(--rrc-accent); outline-offset: 2px; }
+		.rrc .rrc-vh { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+		/* The bar host is a size container, so the phone layout follows the bar's own width; it gets a layer to keep its pop-ups above the fight. */
+		.rrc-host { position: relative; z-index: 50; margin: 8px 0; container: rrc / inline-size; }
+		.rrc-host[data-pop-open] { z-index: 1001; }
+		.rrc-host[data-txm-mode="auth"] { display: flex; flex-direction: column; }
+		.rrc .rrc-bar { position: relative; display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-areas: "brand readouts . controls" "band band band band"; grid-template-rows: minmax(52px, auto) auto; column-gap: 12px; align-items: center; margin: 0; padding: 0 12px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface); box-shadow: inset 0 2px 0 #029E7A; color: var(--rrc-text); font-family: var(--rrc-font); font-size: 12px; font-weight: 400; line-height: 1.35; text-align: left; }
+		.rrc .rrc-bar--gated { flex: 1 1 auto; grid-template-rows: minmax(52px, auto) 1fr; }
+
+		.rrc .rrc-brand { grid-area: brand; display: flex; align-items: center; gap: 8px; min-width: 0; }
+		.rrc .rrc-brand .rrc-skull { flex: none; width: 30px; height: 30px; }
+		.rrc .rrc-title { display: flex; flex-direction: column; line-height: 1.15; white-space: nowrap; }
+		.rrc .rrc-eyebrow { font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--rrc-accent-fg); }
+		.rrc .rrc-name { font-size: 15px; font-weight: 800; color: var(--rrc-text); }
+
+		.rrc .rrc-readouts { grid-area: readouts; align-self: stretch; display: flex; min-width: 0; margin: 0; padding: 0; border-right: 1px solid var(--rrc-line); }
+		.rrc .rrc-cell { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 0 12px; border-left: 1px solid var(--rrc-line); }
+		.rrc .rrc-label { margin: 0; font-size: 10.5px; font-weight: 400; line-height: 1.3; color: var(--rrc-muted); white-space: nowrap; }
+		.rrc .rrc-value { display: flex; align-items: baseline; gap: 4px; margin: 0; font-size: 14px; font-weight: 700; line-height: 1.25; color: var(--rrc-text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+		.rrc .rrc-value b { font-weight: inherit; }
+		.rrc .rrc-sub { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: var(--rrc-muted); }
+		.rrc .rrc-sub:empty { display: none; }
+		.rrc .rrc-cell[data-low="1"] .rrc-sub { font-weight: 700; color: var(--rrc-close); }
+		.rrc .rrc-cell:not([data-low="1"]) .rrc-low { display: none; }
+		.rrc .rrc-status { display: inline-flex; flex: none; align-self: flex-start; align-items: center; gap: 4px; min-height: 24px; margin: 0; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--rrc-primary) 55%, transparent); border-radius: 3px; font-size: 11px; font-weight: 700; color: var(--rrc-primary-fg); white-space: nowrap; }
+
+		.rrc .rrc-nav { display: flex; flex: none; min-width: 0; padding-right: 16px; border-right: 1px solid var(--rrc-line); }
+		.rrc .rrc-back { display: inline-flex; align-items: center; gap: 4px; min-width: 0; min-height: 20px; border-radius: 4px; font-size: 11px; font-weight: 500; color: var(--rrc-muted); text-decoration: none; }
+		.rrc .rrc-back .rrc-icon { flex: none; }
+		.rrc .rrc-back span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.rrc .rrc-back:hover { color: var(--rrc-text); }
+		.rrc .rrc-back:hover span { text-decoration: underline; text-underline-offset: 2px; }
+
+		.rrc .rrc-controls { grid-area: controls; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+		.rrc .rrc-btn { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 8px; height: 32px; margin: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--rrc-text); font-family: inherit; font-size: 12px; font-weight: 700; line-height: 1; white-space: nowrap; appearance: none; }
+		.rrc .rrc-btn .rrc-icon { flex: none; }
+		.rrc .rrc-btn--primary { border-color: var(--rrc-primary); background: var(--rrc-primary); color: var(--rrc-on-primary); }
+		.rrc .rrc-btn--primary:not(:disabled):hover { filter: brightness(1.08); }
+		.rrc .rrc-btn--primary:disabled { border-color: var(--rrc-line); background: var(--rrc-surface-2); color: var(--rrc-muted); filter: none; }
+		.rrc .rrc-btn--ghost { border-color: var(--rrc-line); }
+		.rrc .rrc-btn--ghost:hover { border-color: var(--rrc-accent); }
+		.rrc .rrc-btn--icon { width: 32px; padding: 0; border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); color: var(--rrc-accent-fg); }
+		.rrc .rrc-btn--icon:hover { background: color-mix(in srgb, var(--rrc-accent) 12%, transparent); }
+
+		.rrc .rrc-pick { position: relative; min-width: 0; }
+		.rrc .rrc-trigger { display: flex; align-items: center; gap: 4px; height: 32px; margin: 0; padding: 0 8px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-surface-2); color: var(--rrc-text); font-family: inherit; font-size: 12px; font-weight: 400; line-height: 1.15; text-align: left; appearance: none; }
+		.rrc .rrc-trigger:hover { border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); }
+		.rrc .rrc-trigger[aria-expanded="true"] { border-color: var(--rrc-accent); }
+		.rrc .rrc-trigger__lead { display: flex; flex: none; margin-right: 4px; color: var(--rrc-muted); }
+		.rrc .rrc-trigger__text { display: flex; flex-direction: column; min-width: 0; }
+		.rrc .rrc-trigger__over { font-size: 10.5px; color: var(--rrc-muted); white-space: nowrap; }
+		.rrc .rrc-trigger__value { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 700; }
+		.rrc .rrc-trigger__chev { flex: none; color: var(--rrc-muted); transition: transform .15s ease; }
+		.rrc .rrc-trigger[aria-expanded="true"] .rrc-trigger__chev { transform: rotate(180deg); }
+		.rrc .rrc-slot[data-empty="1"] .rrc-trigger__value { color: var(--rrc-muted); }
+		.rrc .rrc-show { display: none; }
+		.rrc .rrc-slot[data-cur="1"] .rrc-show--1, .rrc .rrc-slot[data-cur="2"] .rrc-show--2, .rrc .rrc-slot[data-cur="3"] .rrc-show--3, .rrc .rrc-slot[data-cur="4"] .rrc-show--4 { display: block; }
+
+		.rrc .rrc-pop { position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; display: flex; flex-direction: column; width: max-content; min-width: 220px; max-width: min(320px, calc(100cqw - 16px)); margin: 0; padding: 4px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--rrc-accent) 35%, transparent), var(--rrc-shadow); }
+		.rrc .rrc-pop__row { position: relative; display: grid; grid-template-columns: 16px minmax(0, 1fr) 14px; align-items: center; gap: 8px; min-height: 40px; margin: 0; padding: 4px 8px; border-radius: 4px; color: var(--rrc-text); font-weight: 400; cursor: pointer; }
+		.rrc .rrc-pop__row:hover { background: var(--rrc-surface-2); }
+		.rrc .rrc-pop__row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+		.rrc .rrc-pop__row:has(input:focus-visible) { outline: 2px solid var(--rrc-accent); outline-offset: -2px; }
+		.rrc .rrc-pop__icon { color: var(--rrc-muted); }
+		.rrc .rrc-pop__text { display: flex; flex-direction: column; min-width: 0; }
+		.rrc .rrc-pop__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 700; line-height: 1.25; }
+		.rrc .rrc-pop__sub { font-size: 10.5px; line-height: 1.25; color: var(--rrc-muted); white-space: nowrap; }
+		.rrc .rrc-pop__check { color: var(--rrc-primary-fg); visibility: hidden; }
+		.rrc .rrc-pop__row input:checked ~ .rrc-pop__check { visibility: visible; }
+		.rrc .rrc-pop__row[data-empty="1"] .rrc-pop__name { font-weight: 600; color: var(--rrc-muted); }
+
+		/* Row 2, the sunken band: back link, advice, notices and war limits; a banner while Start Fight is paused, blocked or unchecked. */
+		.rrc .rrc-band { grid-area: band; display: flex; flex-direction: column; justify-content: center; gap: 8px; min-width: 0; min-height: 36px; margin: 0 -12px; padding: 8px 12px; border-top: 1px solid var(--rrc-line); border-radius: 0 0 5px 5px; background: var(--rrc-sunken); }
+		.rrc .rrc-bar--gated .rrc-band { align-self: stretch; }
+		.rrc .rrc-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; }
+		.rrc .rrc-row:not(:has(> :not([hidden]))) { display: none; }
+		.rrc .rrc-advice-list { display: flex; flex: 1 1 320px; flex-wrap: wrap; align-items: center; gap: 4px 16px; min-width: 0; margin: 0; padding: 0; list-style: none; font-size: 12px; }
+		.rrc .rrc-band[data-alert] .rrc-advice-list { flex-basis: 240px; font-size: 11px; }
+		.rrc .rrc-adv { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 0; padding: 0; color: var(--rrc-text); }
+		.rrc .rrc-adv[title] { cursor: help; }
+		.rrc .rrc-adv--none { font-size: 11px; color: var(--rrc-muted); }
+		.rrc .rrc-adv[data-level="avoid"] { --rrc-level: var(--rrc-below); }
+		.rrc .rrc-adv[data-level="caution"] { --rrc-level: var(--rrc-close); }
+		.rrc .rrc-adv[data-level="ok"] { --rrc-level: var(--rrc-ok); }
+		.rrc .rrc-adv[data-level="unknown"] { --rrc-level: var(--rrc-none); }
+		.rrc .rrc-diamond { flex: none; width: 7px; height: 7px; margin-right: 4px; background: var(--rrc-level, var(--rrc-muted)); transform: rotate(45deg); }
+		.rrc .rrc-adv[data-level="unknown"] .rrc-diamond { background: transparent; box-shadow: inset 0 0 0 1.5px var(--rrc-level); }
+		.rrc .rrc-adv__icon { flex: none; color: var(--rrc-level, var(--rrc-muted)); }
+		.rrc .rrc-adv__text { min-width: 0; }
+		.rrc .rrc-notice { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 0; font-size: 11px; font-weight: 700; color: var(--rrc-below); }
+		.rrc .rrc-notice .rrc-icon { flex: none; }
+
+		.rrc .rrc-limits { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px; margin: 0 0 0 auto; font-size: 11px; line-height: 1.35; color: var(--rrc-muted); font-variant-numeric: tabular-nums; }
+		.rrc .rrc-lim { white-space: nowrap; }
+		.rrc .rrc-limits b { font-weight: 700; color: var(--rrc-text); }
+		.rrc .rrc-limits b[data-ok="0"] { color: var(--rrc-below); }
+		.rrc .rrc-age { font-size: 10.5px; white-space: nowrap; }
+		.rrc .rrc-age[data-stale="1"] { color: var(--rrc-close); }
+		.rrc .rrc-left { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--rrc-primary-fg); white-space: nowrap; }
+		.rrc .rrc-limits .rrc-left b { font-weight: 800; color: inherit; }
+		.rrc .rrc-left .rrc-icon { flex: none; }
+		.rrc .rrc-left--none { color: var(--rrc-below); }
+		.rrc .rrc-left--quiet { color: var(--rrc-text); }
+
+		.rrc .rrc-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 36px; margin: 0; padding: 8px 12px; border: 1px solid var(--rrc-accent); border-radius: 6px; background: color-mix(in srgb, var(--rrc-accent) 10%, var(--rrc-surface)); }
+		.rrc .rrc-banner[data-kind="blocked"] { --rrc-banner: var(--rrc-below); border-color: var(--rrc-below); background: color-mix(in srgb, var(--rrc-below) 14%, var(--rrc-surface)); }
+		.rrc .rrc-banner[data-kind="warn"] { --rrc-banner: var(--rrc-close); border-color: var(--rrc-close); background: color-mix(in srgb, var(--rrc-close) 14%, var(--rrc-surface)); }
+		.rrc .rrc-banner__icon { display: flex; flex: none; color: var(--rrc-banner, var(--rrc-accent-fg)); }
+		.rrc .rrc-banner__msg { flex: 1 1 240px; min-width: 0; margin: 0; font-size: 12.5px; font-weight: 700; line-height: 1.3; color: var(--rrc-text); }
+		.rrc .rrc-banner .rrc-limits { margin-left: auto; }
+
+		.rrc .rrc-gate { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 12.5px; font-weight: 600; line-height: 1.3; color: var(--rrc-text); }
+		.rrc .rrc-gate__icon { display: flex; flex: none; color: var(--rrc-accent-fg); }
+		.rrc .rrc-bar[data-access="denied"] .rrc-gate__icon { color: var(--rrc-below); }
+
+		/* Desktop and tablet: the Outcome list shows inline as a segmented control. */
+		@container rrc (min-width: 641px) {
+		    .rrc .rrc-outcome__trigger { display: none; }
+		    .rrc .rrc-bar .rrc-outcome__list[hidden] { display: grid !important; }
+		    .rrc .rrc-outcome__list { position: static; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; width: auto; min-width: 0; max-width: none; padding: 0; overflow: hidden; border-radius: 4px; background: var(--rrc-surface-2); box-shadow: none; }
+		    .rrc .rrc-outcome__opt { display: flex; justify-content: center; gap: 4px; min-height: 30px; padding: 0 8px; border-radius: 0; }
+		    .rrc .rrc-outcome__opt + .rrc-outcome__opt { border-left: 1px solid var(--rrc-line); }
+		    .rrc .rrc-outcome__opt:hover { background: color-mix(in srgb, var(--rrc-accent) 10%, var(--rrc-surface-2)); }
+		    .rrc .rrc-outcome__opt .rrc-pop__name { font-size: 12px; font-weight: 500; }
+		    .rrc .rrc-outcome__opt .rrc-pop__check { display: none; }
+		    .rrc .rrc-outcome__full { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+		    .rrc .rrc-outcome__opt:has(input:checked) { background: var(--rrc-primary); color: var(--rrc-on-primary); }
+		    .rrc .rrc-outcome__opt:has(input:checked) .rrc-pop__icon { color: var(--rrc-on-primary); }
+		    .rrc .rrc-outcome__opt:has(input:checked) .rrc-pop__name { font-weight: 700; }
+		}
+		/* Narrow desktop and tablet: the controls take their own row. */
+		@container rrc (min-width: 641px) and (max-width: 919px) {
+		    .rrc .rrc-bar { grid-template-columns: auto auto minmax(0, 1fr); grid-template-areas: "brand readouts ." "controls controls controls" "band band band"; grid-template-rows: minmax(52px, auto) auto auto; }
+		    .rrc .rrc-controls { justify-self: end; padding-bottom: 8px; }
+		    .rrc .rrc-bar--gated .rrc-controls { padding-bottom: 0; }
+		}
+		/* Desktop and tablet: Torn's header still shows under the gated bar, so it is one compact row (the message in
+		   a ruled cell) that holdBarSpace pads to the full bar's height less that header. */
+		@container rrc (min-width: 641px) {
+		    .rrc .rrc-bar.rrc-bar--gated { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand band controls"; grid-template-rows: minmax(42px, 1fr); }
+		    .rrc .rrc-bar--gated .rrc-band { min-height: 0; margin: 0; padding: 0 12px; border-top: 0; border-left: 1px solid var(--rrc-line); border-radius: 0; background: none; }
+		}
+		/* Phone: compact readouts beside the skull, then 44px pickers, Escape and settings, then the band. */
+		@container rrc (max-width: 640px) {
+		    .rrc .rrc-bar { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "brand readouts" "controls controls" "band band"; grid-template-rows: minmax(48px, auto) auto auto; column-gap: 8px; padding: 0 8px; }
+		    .rrc .rrc-bar--gated { grid-template-areas: "brand controls" "band band"; grid-template-rows: minmax(48px, auto) 1fr; }
+		    .rrc .rrc-bar[data-readouts="some"] .rrc-title { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+		    .rrc .rrc-readouts { border-right: 0; }
+		    .rrc .rrc-cell { flex: 1 1 auto; padding: 0 8px; }
+		    .rrc .rrc-value { font-size: 13px; }
+		    .rrc .rrc-controls { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; padding-bottom: 8px; }
+		    .rrc .rrc-bar--gated .rrc-controls { display: flex; padding-bottom: 0; }
+		    .rrc .rrc-pick { position: static; }
+		    .rrc .rrc-trigger { height: 44px; }
+		    .rrc .rrc-slot__trigger { width: 100%; }
+		    .rrc .rrc-slot__trigger .rrc-trigger__text { flex: 1 1 auto; }
+		    .rrc .rrc-trigger__value { max-width: none; }
+		    .rrc .rrc-escape { gap: 4px; height: 44px; padding: 0 8px; }
+		    .rrc .rrc-settings { width: 44px; height: 44px; }
+		    .rrc .rrc-pop { top: calc(100% - 4px); right: 0; width: auto; min-width: 0; max-width: none; }
+		    .rrc .rrc-pop__row { min-height: 44px; }
+		    .rrc .rrc-outcome__short { display: none; }
+		    .rrc .rrc-nav { flex: 1 1 100%; padding-right: 0; border-right: 0; }
+		    .rrc .rrc-back { min-height: 32px; font-size: 12px; }
+		    .rrc .rrc-band { margin: 0 -8px; padding: 4px 8px 8px; }
+		    .rrc .rrc-row { gap: 4px 12px; }
+		    .rrc .rrc-advice-list { flex: 1 1 100%; gap: 4px 12px; }
+		    .rrc .rrc-limits { flex: 1 1 100%; justify-content: flex-start; margin-left: 0; }
+		    .rrc .rrc-banner .rrc-limits { margin-left: 0; padding-left: 24px; }
+		    .rrc .rrc-bar--gated .rrc-band { align-items: center; padding: 8px; }
+		    .rrc .rrc-bar--gated .rrc-gate { flex-direction: column; text-align: center; }
+		}
+		@container rrc (max-width: 359px) {
+		    .rrc .rrc-slot__trigger .rrc-trigger__lead { display: none; }
+		    .rrc .rrc-escape .rrc-icon { display: none; }
+		}
+
+		/* Weapon tags sit on Torn's tiles as pseudo-elements, so nothing is added inside React's markup. */
+		[data-txm-warn], [data-txm-disarm] { position: relative; }
+		[data-txm-warn]::after, [data-txm-disarm]::before { position: absolute; right: 5px; bottom: 26px; z-index: 6; pointer-events: none; display: block; margin: 0; padding: 2px 6px; border: 1px solid currentColor; border-radius: 3px; background: var(--rrc-surface); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); font-family: var(--rrc-font); font-size: 10.5px; font-style: normal; font-weight: 700; line-height: 14px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
+		[data-txm-warn]::after { content: "\\25C6\\2002" attr(data-txm-label); color: var(--rrc-muted); }
+		[data-txm-warn="avoid"]::after { color: var(--rrc-below); }
+		[data-txm-warn="caution"]::after { color: var(--rrc-close); }
+		[data-txm-disarm]::before { content: "\\25C6\\2002" attr(data-txm-disarm-label); color: var(--rrc-close); }
+		[data-txm-warn][data-txm-disarm]::before { bottom: 49px; }
+		[data-txm-sel] { outline: 2px solid #029E7A; outline-offset: -2px; }
+
+		/* Settings: the right-side panel over a dimmed page. */
+		.rrc-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 999999; background: rgba(0, 0, 0, .5); }
+		.rrc .rrc-panel { position: absolute; top: 64px; bottom: 64px; right: 0; display: flex; flex-direction: column; width: min(380px, 100%); overflow: hidden; background: var(--rrc-surface); border: 1px solid var(--rrc-line); border-right: 0; box-shadow: inset 0 1px 0 color-mix(in srgb, var(--rrc-accent) 35%, transparent), var(--rrc-shadow); color: var(--rrc-text); }
+		.rrc .rrc-panel :where(h2, h3, p, dl, dt, dd) { margin: 0; padding: 0; font-family: inherit; letter-spacing: normal; text-transform: none; }
+		.rrc .rrc-panel__head { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px; border-bottom: 1px solid var(--rrc-line); }
+		.rrc .rrc-panel__crest { display: flex; align-items: center; gap: 8px; min-width: 0; }
+		.rrc .rrc-panel__crest .rrc-skull { flex: none; width: 32px; height: 32px; }
+		.rrc .rrc-panel__titles { display: flex; flex-direction: column; min-width: 0; line-height: 1.15; }
+		.rrc .rrc-panel__eyebrow { font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--rrc-accent-fg); }
+		.rrc .rrc-panel__title { font-size: 15px; font-weight: 800; line-height: 1.2; color: var(--rrc-text); }
+		.rrc .rrc-panel__body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 16px 16px; }
+		.rrc .rrc-panel__section { display: grid; gap: 12px; padding: 16px 0; border-top: 1px solid var(--rrc-line); }
+		.rrc .rrc-panel__section:first-child { border-top: 0; }
+		.rrc .rrc-panel__heading { font-size: 13px; font-weight: 700; line-height: 1.3; color: var(--rrc-text); }
+		.rrc .rrc-key { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface-2); }
+		.rrc .rrc-key__status { --rrc-dot: var(--rrc-none); display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--rrc-text); }
+		.rrc .rrc-key__status::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 999px; background: var(--rrc-dot); box-shadow: 0 0 0 3px color-mix(in srgb, var(--rrc-dot) 22%, transparent); }
+		.rrc .rrc-key__status[data-state="ok"] { --rrc-dot: var(--rrc-ok); }
+		.rrc .rrc-key__status[data-state="bad"] { --rrc-dot: var(--rrc-below); }
+		.rrc .rrc-key__status[data-state="wait"] { --rrc-dot: var(--rrc-accent); }
+		.rrc .rrc-key__label { margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--rrc-muted); }
+		.rrc .rrc-key__input { display: block; width: 100%; min-width: 0; height: 32px; padding: 0 12px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: none; }
+		.rrc .rrc-key__input::placeholder { color: var(--rrc-muted); opacity: 1; }
+		.rrc .rrc-key__input:hover { border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); }
+		.rrc .rrc-key__input:focus-visible { border-color: var(--rrc-accent); }
+		.rrc .rrc-key__input[data-bad="1"] { border-color: var(--rrc-below); }
+		.rrc .rrc-key__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+		@media (pointer: coarse) { .rrc .rrc-key__input { font-size: 16px; } }
+		.rrc .rrc-setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--rrc-line); }
+		.rrc .rrc-setting:first-child { padding-top: 0; border-top: 0; }
+		.rrc .rrc-setting:last-child { padding-bottom: 0; }
+		.rrc .rrc-setting__name { min-width: 0; font-size: 12.5px; font-weight: 600; color: var(--rrc-text); cursor: pointer; }
+		.rrc .rrc-switch { position: relative; flex: none; width: 34px; height: 20px; padding: 0; border: 0; border-radius: 999px; background: var(--rrc-line); }
+		.rrc .rrc-switch::after { content: ''; position: absolute; top: -6px; right: -6px; bottom: -6px; left: -6px; }
+		.rrc .rrc-switch > span { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--rrc-muted); transition: transform .15s ease; }
+		.rrc .rrc-switch[aria-checked="true"] { background: var(--rrc-primary); }
+		.rrc .rrc-switch[aria-checked="true"] > span { transform: translateX(14px); background: #ffffff; }
+		.rrc .rrc-panel__version { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; font-weight: 600; color: var(--rrc-muted); }
+		.rrc .rrc-chip { flex: none; padding: 0 4px; border: 1px solid color-mix(in srgb, var(--rrc-accent) 55%, transparent); border-radius: 3px; color: var(--rrc-accent-fg); font-size: 10.5px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+		.rrc .rrc-keyuse { display: block; padding: 8px 0; }
+		.rrc .rrc-keyuse__summary { display: flex; align-items: center; gap: 8px; min-height: 40px; border-radius: 4px; list-style: none; cursor: pointer; font-size: 13px; font-weight: 700; color: var(--rrc-text); }
+		.rrc .rrc-keyuse__summary::-webkit-details-marker { display: none; }
+		.rrc .rrc-keyuse__summary .rrc-icon { flex: none; color: var(--rrc-muted); }
+		.rrc .rrc-keyuse__summary:hover .rrc-keyuse__chevron { color: var(--rrc-accent-fg); }
+		.rrc .rrc-keyuse__chevron { margin-left: auto; transition: transform .15s ease; }
+		.rrc .rrc-keyuse[open] .rrc-keyuse__chevron { transform: rotate(180deg); }
+		.rrc .rrc-keyuse__notes { display: grid; gap: 8px; margin-top: 8px; padding: 12px; border-radius: 6px; background: var(--rrc-sunken); }
+		.rrc .rrc-keyuse__note { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 4px 12px; }
+		.rrc .rrc-keyuse__term { font-size: 12px; font-weight: 600; color: var(--rrc-text); }
+		.rrc .rrc-keyuse__text { font-size: 11px; line-height: 1.45; color: var(--rrc-muted); }
+		@media (prefers-reduced-motion: reduce) { .rrc *, .rrc *::before, .rrc *::after { transition: none !important; } }
 	`;
+	// RR Crimes' own parts, on the same tokens: the sticky host, the Order picker (a native select dressed as Crest's
+	// trigger), the main button, the band's lists and the aim outline on Torn's card.
+	const BAR_CSS = `
+		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
+		.rrc .rrc-target { max-width: 280px; }
+		.rrc .rrc-target .rrc-sub { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+		.rrc .rrc-order { min-width: 0; margin: 0 -18px 0 0; padding: 0 18px 0 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 12.5px; font-weight: 700; line-height: 1.25; appearance: none; cursor: pointer; }
+		.rrc .rrc-pick .rrc-trigger__text { flex: 1 1 auto; }
+		.rrc .rrc-pick .rrc-trigger__chev { pointer-events: none; }
+		.rrc .rrc-go { flex: 0 1 auto; justify-content: flex-start; gap: 10px; height: 44px; min-width: 260px; padding: 0 16px; font-size: 15px; font-weight: 800; }
+		.rrc .rrc-go > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+		.rrc .rrc-go__verb { flex: 0 1 auto; }
+		.rrc .rrc-go__meta { flex: 0 3 auto; margin-left: auto; font-size: 11px; font-weight: 600; opacity: .85; }
+		.rrc .rrc-mini { height: 22px; padding: 0 8px; font-size: 11px; }
+		.rrc .rrc-btn--ghost:disabled { opacity: .5; }
+		.rrc .rrc-leftfor { display: grid; gap: 2px; max-height: 30vh; overflow-y: auto; font-size: 11.5px; color: var(--rrc-muted); }
+		.rrc .rrc-leftfor li { display: flex; align-items: center; gap: 8px; }
+		.rrc .rrc-leftfor b { font-weight: 700; color: var(--rrc-text); }
+		.rrc .rrc-last { font-size: 12px; font-weight: 700; color: var(--rrc-text); }
+		.rrc .rrc-last:empty { display: none; }
+		.rrc .rrc-last.rrc-ok { color: var(--rrc-ok); }
+		.rrc .rrc-last.rrc-warn { color: var(--rrc-close); }
+		.rrc .rrc-last.rrc-bad { color: var(--rrc-below); }
+		/* Phone: the main button gets the whole first control row; Order and the gear share the second. */
+		@container rrc (max-width: 640px) {
+			.rrc .rrc-target { display: none; }
+			.rrc .rrc-controls { grid-template-columns: minmax(0, 1fr) auto; }
+			.rrc .rrc-go { grid-column: 1 / -1; order: -1; min-width: 0; }
+		}
+		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -3px; }
+	`;
+	const BRAND = `<div class="rrc-brand">${skull(30)}<span class="rrc-title"><span class="rrc-eyebrow">Ruthless Reborn</span><span class="rrc-name">Crimes · Arson</span></span></div>`;
+	const GEAR = `<button type="button" class="rrc-btn rrc-btn--icon rrc-settings rrc-gear" aria-label="Open settings">${icon("settings", 16)}</button>`;
+	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
 
 	const Panel = {
-		box: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false,
+		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false,
 		refresh() { if (booted) safe("panel", () => this.draw()); },
 		draw() {
 			let crime = null, root = null;
@@ -968,15 +1234,13 @@
 			this.plan = pass ? crime.plan(targets, loadState(), order()) : null;
 			const a = this.plan?.queue[0] || null;
 			this.setAim(a?.target.el || null); // on the card: the row's own children would paint over its outline
+			this.drawSheet(a);
 			if (!crime) { this.box?.remove(); Object.assign(this, { box: null, html: "" }); return; }
-			const box = this.mount();
-			box.classList.toggle("rrc-compact", innerWidth - root.getBoundingClientRect().right < SIDE_ROOM_PX);
-			box.classList.toggle("rrc-open", this.open);
-			const html = this.header() + (pass ? this.body(a) : this.signin());
-			if (html === this.html) return; // unchanged: leave the DOM (and a half-typed key) alone
-			const typed = q(box, ".rrc-key")?.value, focused = document.activeElement?.matches?.(`${P} .rrc-go`);
+			const box = this.mount(root);
+			const html = pass ? this.body(a) : this.gated();
+			if (html === this.html) return; // unchanged: leave the DOM alone
+			const focused = document.activeElement?.matches?.("#rrc-bar .rrc-go");
 			box.innerHTML = this.html = html;
-			if (typed && q(box, ".rrc-key")) q(box, ".rrc-key").value = typed;
 			if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
 		},
 		setAim(card) {
@@ -986,78 +1250,144 @@
 			this.aim = card;
 		},
 		say(text, tone = "") { Object.assign(this, { last: text, tone }); this.refresh(); },
-		mount() {
+		mount(root) {
 			if (!document.getElementById("rrc-style")) {
-				const style = el("style", "", STYLE);
+				const style = el("style");
 				style.id = "rrc-style";
+				style.textContent = CREST_CSS + BAR_CSS;
 				document.head.appendChild(style);
 				const font = el("link");
 				Object.assign(font, { id: "rrc-font", rel: "stylesheet", href: CREST_FONT_URL });
 				document.head.appendChild(font);
 			}
 			if (!this.box?.isConnected) {
-				const box = el("div");
-				box.id = "rrc-panel";
+				const box = el("div", "rrc-host rrc");
+				box.id = "rrc-bar";
 				box.addEventListener("click", (e) => this.onClick(e));
+				// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses the key field).
+				box.addEventListener("mousedown", (e) => { if (e.target.closest?.(".rrc-gear")) { e.preventDefault(); safe("settings", () => this.openSettings()); } });
 				box.addEventListener("change", (e) => {
 					if (!e.target.matches(".rrc-order")) return;
 					storeSet(ORDER_STORAGE, e.target.value);
 					this.refresh();
 				});
 				box.addEventListener("keydown", (e) => {
-					if (e.repeat && e.target.matches(".rrc-go, .rrc-park")) return e.preventDefault(); // a held key repeats clicks: never more than one action per press
-					if (e.key === "Enter" && e.target.matches(".rrc-key")) void this.save();
+					if (e.repeat && e.target.matches(".rrc-go, .rrc-park")) e.preventDefault(); // a held key repeats clicks: never more than one action per press
 				});
-				document.body.appendChild(box);
 				Object.assign(this, { box, html: "" });
 			}
+			if (this.box.nextElementSibling !== root) root.before(this.box); // right above the list, also after Torn redraws it
 			return this.box;
 		},
-		header() {
-			const o = order();
-			return `<div class="rrc-hd"><b>RR CRIMES</b><select class="rrc-order" aria-label="Order">${ORDERS.map(([v, label]) =>
-				`<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></div>`;
+		// Where sign-in stands, and what the gated bar says about it.
+		access() {
+			if (!apiKeyLoaded) return ["verifying", "Loading…"];
+			if (!apiKey()) return ["nokey", "Sign in: open settings and paste your Torn API key"];
+			if (Gate.pass()) return ["ok", "Signed in"];
+			if (Gate.state === "denied") return ["denied", "Access refused: this key is not a Ruthless Reborn member's."];
+			if (Gate.nextTryAt > nowMs()) return ["unavailable", "Sign-in server unavailable. Trying again in a minute."];
+			return ["verifying", "Checking membership…"];
 		},
+		// Signed out: brand, gear and one line; no main button.
+		gated() {
+			const [state, text] = this.access();
+			return `<section class="rrc-bar rrc-bar--gated" aria-label="RR Crimes" data-access="${state}">${BRAND}<div class="rrc-controls">${GEAR}</div>` +
+				`<div class="rrc-band"><p class="rrc-gate" role="status"><span class="rrc-gate__icon">${icon(GATE_ICON[state], 16)}</span><span>${esc(text)}</span></p></div></section>`;
+		},
+		// Signed in (layout A): brand, readouts (Target, Step, Profit, Ready), controls (Order, the main button, the gear)
+		// and the band (Next, Burning, parked steps, Left for you, the last result). Reads state only, so the node suite calls it.
 		body(a) {
-			const p = this.plan, li = (cls, mark, html) => `<li class="${cls}"><span class="rrc-k">${mark}</span>${html}</li>`, st = loadState();
-			const reset = (t, label = "Reset", more = "") => `<button type="button" class="rrc-link rrc-reset" data-key="${esc(t.key)}" data-name="${esc(t.building)}"${more} aria-label="Reset ${esc(t.building)}">${esc(label)}</button>`;
+			const p = this.plan, st = loadState(), o = order();
+			const recipe = a && Recipes.byName.get(a.target.scenario.toLowerCase());
+			const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe) : [];
+			const steps = all.some((s) => s.item === null) ? [] : all; // an item the server's list lacks: no half-named steps
+			const total = steps.length + 1; // the recipe's steps, then Collect
+			const at = !a ? 0 : a.kind === "collect" ? total : a.kind === "inquire" ? 0 : a.step + 1;
+			const ppn = recipe && p.data === "ok" ? Arson.profitPerNerve(recipe) : null;
+			const cell = (label, value, sub = "", cls = "", title = "") => `<div class="rrc-cell${cls}"${title ? ` title="${esc(title)}"` : ""}><dt class="rrc-label">${label}</dt>` +
+				`<dd class="rrc-value"><b>${esc(value)}</b><span class="rrc-sub">${esc(sub)}</span></dd></div>`;
+			const readouts = `<dl class="rrc-readouts">${
+				cell("Target", a ? a.target.building : "—", a ? a.target.scenario : "", " rrc-target", a ? `${a.target.building} · ${a.target.scenario}` : "")}${
+				cell("Step", a && steps.length ? `${at} of ${total}` : "—", a ? a.kind : "")}${
+				// Shown as the Ledger shows it: rounded down to $100.
+				cell("Profit", ppn === null ? "—" : `$${(Math.floor(ppn / 100) / 10).toFixed(1)}k`, ppn === null ? "" : "per nerve")}${
+				cell("Ready", String(p.queue.length), p.queue.length === 1 ? "target" : "targets")}</dl>`;
+			const picker = `<label class="rrc-pick rrc-trigger"><span class="rrc-trigger__text"><span class="rrc-trigger__over">Order</span><select class="rrc-order">${
+				ORDERS.map(([v, label]) => `<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></span>${icon("chevron", 14, "rrc-trigger__chev")}</label>`;
+			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go">${icon("flame", 16)}<span class="rrc-go__verb">${esc(a.verb)}</span>` +
+				`<span class="rrc-go__meta">${esc([a.target.building, a.sub, a.nerve + " nerve"].filter(Boolean).join(" · "))}</span></button>` :
+				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled>${icon("timer", 16)}<span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></button>`;
+			const reset = (t, more = "") => `<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-reset" data-key="${esc(t.key)}" data-name="${esc(t.building)}"${more} aria-label="Reset ${esc(t.building)}">Reset</button>`;
 			const resetIfCounted = (t) => (t.key in st.progress || t.key in st.failed ? reset(t) : "");
-			let h = a ? `<button type="button" class="rrc-go"><span class="rrc-n">${a.nerve} nerve</span><span class="rrc-v">${esc(a.verb)}</span><span class="rrc-w">${esc(where(a))}</span></button>` :
-				`<button type="button" class="rrc-go rrc-idle"><span class="rrc-v">Waiting</span><span class="rrc-w">Nothing to click right now</span></button>`;
-			h += `<div class="rrc-bar"><span class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</span><button type="button" class="rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide details" : "Details"}</button></div><div class="rrc-more">`;
-			if (a) {
-				const recipe = Recipes.byName.get(a.target.scenario.toLowerCase());
-				const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe) : [];
-				const steps = all.some((s) => s.item === null) ? [] : all; // an item the server's list lacks: no half-named steps
-				const at = a.kind === "collect" ? steps.length : a.kind === "inquire" ? -1 : a.step;
-				h += `<h4>Recipe · ${esc(a.target.scenario)}</h4><ol class="rrc-recipe">`;
-				if (a.kind === "inquire") h += li("rrc-now", "▸", "<span>Inquire</span>");
-				steps.forEach((s, i) => {
-					const cls = i < at ? "rrc-done" : i === at ? "rrc-now" : "";
-					const tag = !s.park ? "" : `<span class="rrc-tag">${esc(s.kind === "stoke" ? "stoke " + recipe.actions.stokeTime : "you pick when")}</span>`;
-					h += li(cls, cls === "rrc-done" ? "✓" : cls ? "▸" : "·", `<span>${esc(`${STEP_VERB[s.kind]} ${s.item}${s.of > 1 ? ` (${s.n}/${s.of})` : ""}`)}${tag}</span>`);
-				});
-				h += li(a.kind === "collect" ? "rrc-now" : "", a.kind === "collect" ? "▸" : "·", "<span>Wait for the fire to go out, then Collect</span>") + "</ol>";
+			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
+			const items = [];
+			// Recipes or prices not in: nothing is queued but Collect, and the band says which is missing.
+			if (p.data !== "ok") {
+				const [what, state] = p.data === "no-recipes" ? ["Recipes", Recipes.state] : ["Prices", Materials.state];
+				items.push(state === "loading" ? li("timer", `<span>Loading ${what.toLowerCase()}…</span>`) : `<li class="rrc-notice">${icon("warn", 12)}<span>${what} unavailable — retrying</span></li>`);
 			}
-			h += `<h4>Up next</h4><ol>${p.queue.slice(1, 5).map((x) => li("", "·", `<span>${esc(x.verb)} · ${esc(x.target.building)}</span>`)).join("") || li("", "·", "<span>Nothing</span>")}</ol>`;
-			if (p.parked.length || p.burning.length) {
-				h += `<h4>Burning</h4><ul class="rrc-burning">${p.parked.map((x, i) => li("", '<span class="rrc-fire">•</span>',
-					`<span class="rrc-grow"><b>${esc(x.target.building)}</b> · ${esc(x.verb)}${x.sub ? ` (${esc(x.sub)})` : ""}</span><button type="button" class="rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>${resetIfCounted(x.target)}`)).join("")}${
-					p.burning.map((t) => li("", '<span class="rrc-fire">•</span>', `<span class="rrc-grow">${esc(t.building)} · ${esc(t.scenario)}</span>${resetIfCounted(t)}`)).join("")}</ul>`;
-			}
-			h += `<h4>Left for you (${p.left.length})</h4><ul class="rrc-left">${p.left.map((x) => li("", "–", `<span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>${x.target.key in stuck ? reset(x.target, "Reset", ' data-stuck="1"') : ""}`)).join("")}</ul>`;
-			h += `<div class="rrc-foot">${a && a.kind !== "collect" && a.kind !== "inquire" ? reset(a.target, "Reset " + a.target.building) : ""}<button type="button" class="rrc-link rrc-copy">Copy log</button></div></div>`;
-			return h;
+			const next = p.queue[1];
+			if (next) items.push(li("check", `<span>Next: ${esc(next.verb)} · ${esc(next.target.building)}</span>`));
+			if (p.burning.length) items.push(li("timer", `<span>Burning:</span>${p.burning.map((t) => `<span>${esc(t.building)}</span>${resetIfCounted(t)}`).join("<span>·</span>")}`, " rrc-burning"));
+			p.parked.forEach((x, i) => {
+				const when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(x.target.scenario.toLowerCase())?.actions.stokeTime || "later");
+				items.push(li("flame", `<span>${esc(when)}: ${esc(x.target.building)} · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>${resetIfCounted(x.target)}`));
+			});
+			if (p.left.length) items.push(li("info", `<span>Left for you: ${p.left.length}</span><button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide" : "Show"}</button>`));
+			const left = `<ul class="rrc-leftfor"${this.open ? "" : " hidden"}>${p.left.map((x) => `<li><span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>${
+				x.target.key in stuck ? reset(x.target, ' data-stuck="1"') : ""}</li>`).join("")}</ul>`;
+			return `<section class="rrc-bar" aria-label="RR Crimes" data-readouts="some">${BRAND}${readouts}<div class="rrc-controls">${picker}${go}${GEAR}</div>` +
+				`<div class="rrc-band"><div class="rrc-row"><ul class="rrc-advice-list"${items.length ? "" : " hidden"}>${items.join("")}</ul></div>${left}` +
+				`<p class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</p></div></section>`;
 		},
-		signin() {
-			const status = this.note || (!apiKeyLoaded ? "Loading…" :
-				!apiKey() ? "Ruthless Reborn members only. Paste your Torn API key (Public access) to sign in." :
-				Gate.state === "denied" ? "Access refused: this key is not a Ruthless Reborn member's." :
-				Gate.nextTryAt > nowMs() ? "Sign-in server unavailable. Trying again in a minute." : "Checking membership…");
-			return `<div class="rrc-signin"><label class="rrc-lbl" for="rrc-key">RR Crimes · Torn API key</label><div class="rrc-keyrow"><input type="password" id="rrc-key" class="rrc-key" autocomplete="off" spellcheck="false" placeholder="Public access key"><button type="button" class="rrc-save">Save</button></div><p class="rrc-status" role="status">${esc(status)}</p></div>`;
+		// The gear's sheet (Attack Advisor's settings panel): the key and Save, the sign-in status, Copy log, Reset aimed
+		// target and the version. Opening it again only puts the cursor back in the key field.
+		openSettings() {
+			if (this.sheet?.isConnected) return q(this.sheet, ".rrc-key__input").focus();
+			const sheet = el("div", "rrc rrc-overlay", `<section class="rrc-panel" role="dialog" aria-modal="true" aria-labelledby="rrc-settings-title">` +
+				`<header class="rrc-panel__head"><div class="rrc-panel__crest">${skull(32)}<span class="rrc-panel__titles"><span class="rrc-panel__eyebrow">Ruthless Reborn</span>` +
+				`<h2 class="rrc-panel__title" id="rrc-settings-title">RR Crimes settings</h2></span></div><button type="button" class="rrc-btn rrc-btn--icon rrc-close" aria-label="Close settings">${icon("close", 16)}</button></header>` +
+				`<div class="rrc-panel__body"><section class="rrc-panel__section"><h3 class="rrc-panel__heading">Access</h3><div class="rrc-key">` +
+				`<p class="rrc-key__status" id="rrc-key-status" role="status"></p><label class="rrc-key__label" for="rrc-key">Torn API key</label>` +
+				`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
+				`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div></section>` +
+				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">This page</h3><div class="rrc-key__actions">` +
+				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button><button type="button" class="rrc-btn rrc-btn--ghost rrc-reset">Reset aimed target</button></div></section>` +
+				`<p class="rrc-panel__section rrc-panel__version"><span>RR Crimes</span><span class="rrc-chip">v${VERSION}</span></p></div></section>`);
+			sheet.id = "rrc-settings";
+			// Closes only when the click began on the backdrop: a text-selection drag out of the key field must not close it.
+			let down = false;
+			sheet.addEventListener("mousedown", (e) => { down = e.target === sheet; });
+			sheet.addEventListener("click", (e) => { if (e.target === sheet) { if (down) this.closeSettings(); } else this.onClick(e); });
+			sheet.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches(".rrc-key__input")) void this.save(); });
+			document.addEventListener("keydown", this.onEsc);
+			document.body.appendChild(sheet);
+			this.sheet = sheet;
+			this.drawSheet(this.plan?.queue[0] || null);
+			q(sheet, ".rrc-key__input").focus();
+		},
+		onEsc: (e) => { if (e.key === "Escape") Panel.closeSettings(); },
+		closeSettings() {
+			this.sheet?.remove();
+			this.sheet = null;
+			document.removeEventListener("keydown", this.onEsc);
+			if (this.box) q(this.box, ".rrc-gear")?.focus();
+		},
+		// Keeps an open sheet's status, and its Reset (the aimed target while it is on a recipe step), up to date.
+		drawSheet(a) {
+			if (!this.sheet?.isConnected) return;
+			const [state, text] = this.access(), status = q(this.sheet, ".rrc-key__status"), reset = q(this.sheet, ".rrc-reset");
+			const say = this.note || (state === "nokey" ? "No API key set. Ruthless Reborn members only: paste your Torn API key (Public Access)." : text);
+			if (status.textContent !== say) status.textContent = say;
+			status.dataset.state = this.note ? (/^(Could not|Keys are)/.test(this.note) ? "bad" : "wait") : { ok: "ok", denied: "bad", unavailable: "bad", verifying: "wait" }[state] || "";
+			const t = a && a.kind !== "collect" && a.kind !== "inquire" ? a.target : null;
+			Object.assign(reset.dataset, { key: t?.key || "", name: t?.building || "" });
+			reset.disabled = !t;
+			reset.title = t ? `${t.building} starts its recipe again` : "Nothing aimed at a recipe step";
 		},
 		async save() {
-			const value = q(this.box, ".rrc-key")?.value.trim() || "";
+			const value = (this.sheet && q(this.sheet, ".rrc-key__input"))?.value.trim() || "";
 			if (!validApiKey(value)) { this.note = "Keys are 16 or 50 letters and numbers."; return this.refresh(); }
 			this.note = "Saving…";
 			this.refresh();
@@ -1070,7 +1400,7 @@
 		},
 		onClick(e) {
 			const b = e.target.closest?.("button");
-			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the panel
+			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
 			const p = this.plan;
 			if (b.matches(".rrc-go")) { if (p?.queue[0]) void Runner.click(p.queue[0]); }
 			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) void Runner.click(a); }
@@ -1086,6 +1416,8 @@
 					.then(() => this.say("Log copied", "ok"), () => this.say("Could not copy the log", "warn"));
 			} else if (b.matches(".rrc-save")) void this.save();
 			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.refresh(); }
+			else if (b.matches(".rrc-gear")) this.openSettings();
+			else if (b.matches(".rrc-close")) this.closeSettings();
 		},
 	};
 
@@ -1099,11 +1431,10 @@
 			storeDelete("rr_crimes_recipes_v1");
 			let timer = null;
 			const later = () => { if (!timer) timer = setTimeout(() => { timer = null; Panel.refresh(); }, 150); };
-			// Torn re-renders the list as it answers and the panel follows; the panel's own changes are
-			// ignored so it never feeds itself. The timer only redraws the panel.
-			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target))) later(); })
+			// Torn re-renders the list as it answers and the bar follows; the bar's and its settings sheet's own changes
+			// are ignored so it never feeds itself. The timer only redraws the bar.
+			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target) && !Panel.sheet?.contains(r.target))) later(); })
 				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
-			window.addEventListener("resize", later);
 			// Back on this tab: another tab may have moved targets on meanwhile.
 			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") { adoptCounts(); Panel.refresh(); } }));
 			Panel.refresh();
