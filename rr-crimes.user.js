@@ -134,6 +134,11 @@
 		try { localStorage.setItem(k, v); } catch (e) {}
 	}
 
+	function storeDelete(k) {
+		try { if (typeof GM_deleteValue === "function") GM_deleteValue(k); } catch (e) {}
+		try { localStorage.removeItem(k); } catch (e) {}
+	}
+
 	// Protected storage: TornPDA's own store, else the script manager's (GM_* or GM.*). A store that
 	// does not answer within STORAGE_TIMEOUT_MS counts as failed.
 	function protectedStore() {
@@ -546,9 +551,13 @@
 				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
 				const steps = Arson.recipeSteps(recipe);
 				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
-				if (ppn <= 0) return skip("Ledger says this loses money.");
+				// Price decides only whether to start a target. One with items already in it (a count, its fuel placed with
+				// Ignite live, or a lit fire with a count) is finished whatever prices say now, or those items are wasted.
+				const n = state.progress[t.key];
+				const started = t.title !== "Inquire" && (n > 0 || (t.title === "Ignite" && !t.disabled) || ((t.title === "Stoke" || t.title === "Dampen") && n !== undefined));
+				if (!started && ppn <= 0) return skip("Ledger says this loses money.");
 				// Shown as the Ledger shows it: rounded down to $100.
-				if (ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve ($${(Math.floor(ppn / 100) / 10).toFixed(1)}k)`);
+				if (!started && ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve ($${(Math.floor(ppn / 100) / 10).toFixed(1)}k)`);
 				if (t.title === "Inquire") return act(2, ppn, { kind: "inquire", verb: "Inquire", title: "Inquire", nerve: 0 });
 				if ((t.title === "Stoke" || t.title === "Dampen") && state.progress[t.key] === undefined) return void burning.push(t);
 				// Out of an item holds back only the recipe step; the target can still be collected.
@@ -1007,6 +1016,8 @@
 		window.__rrCrimes = true;
 		const start = () => {
 			booted = true;
+			// 1.0.0 kept the recipes and their last fetch time under this key; 1.1.0 reads them live and never reads it.
+			storeDelete("rr_crimes_recipes_v1");
 			let timer = null;
 			const later = () => { if (!timer) timer = setTimeout(() => { timer = null; Panel.refresh(); }, 150); };
 			// Torn re-renders the list as it answers and the panel follows; the panel's own changes are
