@@ -929,10 +929,12 @@
 	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "other-tab")) : fn();
 
 	const Runner = {
-		busy: false, subID: null, wait: null,
+		// opened: the action (target and log state) whose picker the last press opened, while no other press came since.
+		busy: false, subID: null, wait: null, opened: null,
 		// One member press in, at most one click on Torn's page out (and so at most one game action), and only on exactly
-		// the target, item and action the panel promised.
-		async click(a) {
+		// the target, item and action the panel promised, and only the click its button showed (shown: the step it was
+		// drawn with; a direct call takes the page as it is now).
+		async click(a, shown = stepOf(a)) {
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
 			this.subID = a.subID;
@@ -948,10 +950,11 @@
 					const p = planNow(), now = [...p.queue, ...p.parked].find((x) => x.subID === a.subID);
 					if (!now || now.kind !== a.kind || now.itemID !== a.itemID) return "moved";
 					a = now;
-					return this.run(a, info, sig(a));
+					return this.run(a, info, sig(a), shown);
 				});
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
+			this.opened = result === "opened" ? a.subID + ":" + sig(a) : null;
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
@@ -970,9 +973,9 @@
 				this.wait = { subID: a.subID, crimeID: a.crimeID, done: (entry) => { clearTimeout(timer); this.wait = null; resolve(entry); } };
 			});
 		},
-		// One press: one click on Torn's page, the one the page needs next (stepOf). planned is the shared log's state the
-		// action was planned on.
-		async run(a, info, planned) {
+		// One press: one click on Torn's page, the one the page needs next (stepOf) and its button showed (shown). planned is
+		// the shared log's state the action was planned on.
+		async run(a, info, planned, shown) {
 			if (!Gate.pass()) return "skipped";
 			const live = () => rowOf(a.subID);
 			// Torn's control for the action: its Dismiss beside a failed target's disabled button, else the commit button.
@@ -997,6 +1000,12 @@
 			// Still in Torn's list but not drawn, even once scrolled to: noted like a mismatch.
 			if (!row) return TornData.targets.has(a.subID) ? miss("unseen", "Can't bring this target into view") : "skipped";
 			const step = stepOf(a, row);
+			// The picker this action's last press opened is closed again: noted as a miss, so a picker that keeps closing
+			// leaves the target to the member rather than asking for "Open items" for ever.
+			if (step === "open" && this.opened === a.subID + ":" + planned) miss("opened", "Torn's item picker keeps closing — finish by hand");
+			// The page needs another click than the one the button showed (its row drawn again with the item still chosen, a
+			// picker closed, a slot cleared): nothing is clicked, and the bar then shows the right one.
+			if (step !== shown) return "moved";
 			if (step === "open") {
 				// Checked with no wait before the click: the same row, with its slot.
 				if (live() !== row || !slotOf(row)) return mismatch();
@@ -1481,7 +1490,7 @@
 			// the action itself (the only press that costs nerve).
 			const step = a && stepOf(a), retry = a?.retry ? "Retry: " : "";
 			const verb = !a ? "" : step === "open" ? `${retry}Open items · ${a.item}` : step === "choose" ? `${retry}Choose ${a.item}` : a.verb;
-			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go">${icon("flame", 16)}<span class="rrc-go__verb">${esc(verb)}</span>` +
+			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go" data-step="${step}">${icon("flame", 16)}<span class="rrc-go__verb">${esc(verb)}</span>` +
 				`<span class="rrc-go__meta">${esc([t.building, a.sub, step === "press" ? a.nerve + " nerve" : ""].filter(Boolean).join(" · "))}</span></button>` :
 				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled>${icon("timer", 16)}<span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></button>`;
 			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
@@ -1502,9 +1511,9 @@
 			if (waiting.length) items.push(li("timer", `<span>Waiting on Torn: ${waiting.map((x) => esc(named(x.subID).building)).join(" · ")}</span>`, " rrc-waiting"));
 			p.parked.forEach((x, i) => {
 				const n = named(x.subID), when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(String(n.scenario).toLowerCase())?.actions.stokeTime || "later");
-				const press = { open: "Open items", choose: "Choose " + x.item }[stepOf(x)] || (x.kind === "dampen" ? "Dampen now" : "Stoke now");
+				const next = stepOf(x), press = { open: "Open items", choose: "Choose " + x.item }[next] || (x.kind === "dampen" ? "Dampen now" : "Stoke now");
 				items.push(li("flame", `<span>${esc(when)}: ${esc(n.building)} · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
-					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}">${esc(press)}</button>`));
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}" data-step="${next}">${esc(press)}</button>`));
 			});
 			if (p.left.length) items.push(li("info", `<span>Left for you: ${p.left.length}</span><button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide" : "Show"}</button>`));
 			// A stuck target's Reset tries its step again.
@@ -1583,7 +1592,7 @@
 			const b = e.target.closest?.("button");
 			if (!b || !e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
 			// Left for you closes first: the click's own redraw shrinks the bar before the runner brings the row into view under it.
-			if (b.matches(".rrc-go, .rrc-park")) { const a = this.actionOf(b); if (a) { this.open = false; void Runner.click(a); } }
+			if (b.matches(".rrc-go, .rrc-park")) { const a = this.actionOf(b); if (a) { this.open = false; void Runner.click(a, b.dataset.step); } }
 			else if (b.matches(".rrc-reset")) {
 				// A stuck target tries its step again: only this page's mismatch notes go.
 				const subID = Number(b.dataset.sub);
