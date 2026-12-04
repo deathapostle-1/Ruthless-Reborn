@@ -467,8 +467,19 @@
 		};
 	}
 
+	// Torn's refusal of an action, as its page reads one: DB.uiError, or an error at the reply's top level (its shape is in
+	// a part of Torn's page code not read here: text, or an object with a message). "" when there is none.
+	const tornError = (json) => {
+		const e = json?.DB?.uiError || json?.error;
+		return !e ? "" : typeof e === "string" ? e : String(e.message || e.error || "Torn refused it");
+	};
+
 	const TornData = {
 		targets: new Map(), items: [], offset: 0, empty: false, listeners: {},
+		// Each reply this page reads is its own log entry: a random id for the page and a count. (Torn's outcome.ID names its
+		// story text and DB.time is whole seconds, so two alike presses in one second look the same.) No other tab sees this
+		// page's replies.
+		tab: Math.random().toString(36).slice(2, 10), replies: 0,
 		on(event, fn) { (this.listeners[event] = this.listeners[event] || []).push(fn); },
 		emit(event, arg) { for (const fn of this.listeners[event] || []) safe("torn-data " + event, () => fn(arg)); },
 		// Listens to the page's own fetch and XHR. It reads a copy of each reply and swallows its own errors, so the page
@@ -478,29 +489,36 @@
 			// wrappers and would lose its own requests; wrap with exportFunction if members play on Firefox.
 			if (typeof exportFunction === "function") return;
 			try {
-				const page = PAGE, pageFetch = page.fetch;
+				// Each reply object is read once, even if the page is handed the same one twice.
+				const page = PAGE, pageFetch = page.fetch, seen = new WeakSet(), first = (o) => !seen.has(o) && !!seen.add(o);
 				if (typeof pageFetch === "function") {
 					page.fetch = function (input, init) {
 						const reply = pageFetch.apply(this, arguments);
 						safe("torn-data", () => {
 							const req = arsonRequest(input, init);
 							// A request that fails is the page's to see; this copy only drops it.
-							if (req) reply.then((r) => r.clone().text()).then((text) => safe("torn-data", () => TornData.take(req, text)), () => {});
+							if (req) reply.then((r) => (first(r) ? r.clone().text() : null)).then((text) => text != null && safe("torn-data", () => TornData.take(req, text)), () => {});
 						});
 						return reply;
 					};
 				}
 				const xhr = page.XMLHttpRequest?.prototype;
 				if (xhr) {
-					const open = xhr.open, send = xhr.send, urls = new WeakMap();
+					const open = xhr.open, send = xhr.send, urls = new WeakMap(), reqs = new WeakMap();
 					xhr.open = function (method, url) {
 						safe("torn-data", () => urls.set(this, url));
 						return open.apply(this, arguments);
 					};
+					// One listener per XHR; each send's reply is read once, with that send's request (an XHR can be used again).
 					xhr.send = function (body) {
 						safe("torn-data", () => {
 							const req = arsonRequest(urls.get(this), { body });
-							if (req) this.addEventListener("load", () => safe("torn-data", () => TornData.take(req, this.responseText)));
+							reqs.set(this, req);
+							if (req && first(this)) this.addEventListener("load", () => safe("torn-data", () => {
+								const sent = reqs.get(this);
+								reqs.delete(this);
+								if (sent) TornData.take(sent, this.responseText);
+							}));
 						});
 						return send.apply(this, arguments);
 					};
@@ -510,9 +528,15 @@
 		// One reply. A list replaces the targets; an attempt updates its target and goes in the action log; so does a
 		// dismiss, whose reply is the job's final result with no list.
 		take(req, text) {
-			let DB;
-			try { DB = JSON.parse(text).DB; } catch (e) { return; }
-			if (req.step === "prepare") return void (DB?.outcome && !DB.uiError && this.answer(req, DB, null));
+			let json;
+			try { json = JSON.parse(text); } catch (e) { return; }
+			const DB = json?.DB, refused = req.step !== "crimesList" && tornError(json);
+			// Torn refused the action (its page shows the error and no outcome): nothing happened to the target.
+			if (refused) {
+				Pending.clear(req.subID, req.crimeID);
+				return this.emit("refused", { subID: req.subID, crimeID: req.crimeID, message: refused });
+			}
+			if (req.step === "prepare") return void (DB?.outcome && this.answer(req, DB, null));
 			const list = DB?.crimesByType?.targets;
 			if (!Array.isArray(list) || DB.uiError) return;
 			// A list with no targets is ignored (what Torn sends in jail or hospital is not known): every target stays tracked until
@@ -541,9 +565,9 @@
 		},
 		// Torn's answer to one action, in the target's log, and "attempt" for it.
 		answer(req, DB, raw) {
-			// outcome.ID names Torn's story text, not the action, so the reply's second keeps two alike presses apart.
-			const entry = ActionLog.add(req.subID, `${req.crimeID}:${DB.outcome.ID}:${DB.time}`,
+			const entry = ActionLog.add(req.subID, this.tab + ":" + ++this.replies,
 				{ crimeID: req.crimeID, itemID: req.itemID, at: Date.now(), result: DB.outcome.result, damage: raw ? raw.damage ?? 0 : null });
+			Pending.clear(req.subID, req.crimeID);
 			if (entry) this.emit("attempt", { subID: req.subID, entry, target: this.targets.get(req.subID) || null });
 		},
 	};
@@ -563,7 +587,7 @@
 		// False until this browser saw the target's Inquire: a target started elsewhere is "Started outside RR Crimes".
 		ready(subID) { return this.get(subID).some((e) => e.crimeID === ACTION.inquire); },
 		subIDs() { return readList(ACTIONS_STORAGE).filter(Number.isSafeInteger); },
-		// Adds a reply's entry unless that reply is already in (seen twice, here or in another tab). Returns the entry or null.
+		// Adds a reply's entry unless an entry with its id is already in. Returns the entry or null.
 		add(subID, id, fields) {
 			const list = this.get(subID);
 			if (list.some((e) => e.id === id)) return null;
@@ -576,9 +600,22 @@
 		},
 		drop(subID) {
 			storeDelete(this.key(subID));
+			storeDelete(Pending.key(subID));
 			const ids = this.subIDs();
 			if (ids.includes(subID)) storeSet(ACTIONS_STORAGE, JSON.stringify(ids.filter((x) => x !== subID)));
 		},
+	};
+	// A commit this browser made whose reply has not come yet, one per target and shared by the tabs: until it comes the
+	// button presses nothing more on that target, and if it never comes the target is left to the member. Cleared by that
+	// target's reply for that action, or Torn's refusal; deleted with the target's log when it leaves Torn's list.
+	// shortcut: a note whose target leaves Torn's list while no page is open stays in storage (a few bytes, never read again).
+	const PENDING_STORAGE = "rr_crimes_pending_v1";
+	const Pending = {
+		since: Date.now(), // this page's start: a note made before it (a reload mid-step) can never get its reply here
+		key: (subID) => PENDING_STORAGE + ":" + subID,
+		get(subID) { try { const v = JSON.parse(storeGet(this.key(subID))); return v && typeof v === "object" ? v : null; } catch (e) { return null; } },
+		set(a) { storeSet(this.key(a.subID), JSON.stringify({ subID: a.subID, crimeID: a.crimeID, logLength: ActionLog.get(a.subID).length, at: Date.now() })); },
+		clear(subID, crimeID) { if (this.get(subID)?.crimeID === crimeID) storeDelete(this.key(subID)); },
 	};
 
 	// Now, at document-start, before Torn's own scripts ask for anything. Everything that touches the page waits for Boot.
@@ -713,8 +750,14 @@
 		plan({ targets, log, recipes, materials, items, order }) {
 			const data = Recipes.state !== "ok" ? "no-recipes" : Materials.state !== "ok" ? "no-prices" : "ok";
 			const burning = [], left = [], waiting = [], rows = [];
-			// How many of an item the member can use: none when Torn lists none or marks it locked.
-			const stock = (tornId) => { const i = items.find((x) => x.itemID === tornId); return i && !i.locked ? i.total : 0; };
+			// How many of an item the member can use: none when Torn lists none, marks it locked, or marks it out of fuel
+			// (hasAmmo false: a Flamethrower with no fuel, its picker cell disabled).
+			const stock = (tornId) => { const i = items.find((x) => x.itemID === tornId); return i && !i.locked && i.hasAmmo !== false ? i.total : 0; };
+			// Why a step's item is short; "fuel" when the member has the item but Torn marks it out of fuel.
+			const out = (s) => {
+				const i = items.find((x) => x.itemID === materials.get(s.resourceId).tornId);
+				return "Out of " + s.item + (i && !i.locked && i.total > 0 && i.hasAmmo === false ? " fuel" : "");
+			};
 			targets.forEach((t) => {
 				const subID = t.subID, entries = log.get(subID), last = entries[entries.length - 1], fire = t.snapshot;
 				const offered = (crimeID) => t.actions.find((x) => x.crimeID === crimeID);
@@ -737,6 +780,10 @@
 				if (t.failReason) return later(); // no item goes into a failed job
 				// Past Inquire with no Inquire seen in this browser: its steps so far are unknown.
 				if (!inquire && !log.ready(subID)) return skip("Started outside RR Crimes — finish by hand");
+				// A step Torn has that the log has not (its reply lost): Torn offers Ignite with no Place logged, or a fire burns
+				// with no Ignite logged. The button never repairs a recipe.
+				const logged = (crimeID) => entries.some((e) => e.crimeID === crimeID && won(e));
+				if ((offered(ACTION.ignite) && !logged(ACTION.place)) || (fire && !logged(ACTION.ignite))) return skip("Off recipe — finish by hand");
 				if (data !== "ok") return later(); // held, never pressed, until recipes and prices are both in
 				if (!recipe) return skip("No recipe in the Ledger.");
 				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
@@ -754,14 +801,14 @@
 						const m = materials.get(s.resourceId);
 						return stock(m.tornId) < (m.isTool ? 1 : steps.filter((x) => x.resourceId === s.resourceId).length);
 					});
-					if (short) return skip("Out of " + short.item);
+					if (short) return skip(out(short));
 				}
 				if (inquire) return act(2, "inquire", inquire.crimeID, inquire.nerve, "Inquire");
 				if (breach) return act(1, "breach", breach.crimeID, breach.nerve, "Breach");
 				if (plant) {
 					// The member's own evidence item is planted (Torn chooses which: the one it asks for), so it is checked like any step's.
 					const evidence = steps.find((s) => s.kind === "evidence");
-					if (evidence && stock(materials.get(evidence.resourceId).tornId) < 1) return skip("Out of " + evidence.item);
+					if (evidence && stock(materials.get(evidence.resourceId).tornId) < 1) return skip(out(evidence));
 					return act(1, "plant", plant.crimeID, plant.nerve, "Plant evidence");
 				}
 				// The log against the recipe: each successful Place, Ignite, Stoke or Dampen must be the next step, with its
@@ -776,7 +823,7 @@
 					done++;
 				}
 				const s = todo[done], a = s && offered(ACTION[s.kind]), itemID = s ? materials.get(s.resourceId).tornId : null;
-				if (s && stock(itemID) < 1) return skip("Out of " + s.item);
+				if (s && stock(itemID) < 1) return skip(out(s));
 				// Torn's own limits: no Stoke at 100% damage, no Dampen once the fire is out.
 				const usable = a && !(s.kind === "stoke" && t.damage >= 100) && !(s.kind === "dampen" && fire && fire.areas.every((x) => !x.current));
 				if (!usable) return later(); // nothing to press now: Torn does not offer the step (or every step is done)
@@ -829,7 +876,9 @@
 	// A planned action as it stands: its kind, its item and how many replies its target's log holds.
 	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
 	// The plan for now, from Torn's data: empty until Torn's first list, and while Torn's latest list has no targets. A
-	// stuck target is in Left for you instead, until Torn's data plans something else for it.
+	// stuck target is in Left for you instead, until Torn's data plans something else for it. A target whose commit Torn
+	// has not answered waits for that answer, pressed no more; a minute after the press, or when the press was made before
+	// this page loaded, the answer counts as lost and the target is left to the member (until a late answer comes).
 	function planNow() {
 		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], data });
 		if (!listSeen) return none("no-list");
@@ -840,6 +889,16 @@
 			if (!list || sig(list[i]) !== s.sig) { stuck.delete(subID); misses.delete(subID); continue; }
 			list.splice(i, 1);
 			p.left.push({ subID, why: s.why, stuck: true });
+		}
+		for (const subID of TornData.targets.keys()) {
+			const note = Pending.get(subID), lists = [p.queue, p.parked, p.burning, p.waiting, p.left];
+			// No note, or its reply is in the log already (logged by any tab).
+			if (!note || ActionLog.get(subID).slice(note.logLength).some((e) => e.crimeID === note.crimeID)) continue;
+			const list = lists.find((l) => l.some((x) => x.subID === subID));
+			if (!list) continue; // finished
+			list.splice(list.findIndex((x) => x.subID === subID), 1);
+			if (note.at >= Pending.since && Date.now() - note.at < LATE_WATCH_MS) p.waiting.push({ subID });
+			else p.left.push({ subID, why: "Torn's answer never came — finish this target by hand" });
 		}
 		return p;
 	}
@@ -910,6 +969,12 @@
 		}
 		Panel.refresh();
 	});
+	// Torn refused the action under way: its wait ends at once, with Torn's message.
+	TornData.on("refused", ({ subID, crimeID, message }) => {
+		const wait = Runner.wait;
+		if (wait && wait.subID === subID && wait.crimeID === crimeID) wait.done({ refused: message });
+		Panel.refresh();
+	});
 	TornData.on("gone", (subID) => { stuck.delete(subID); misses.delete(subID); late.delete(subID); });
 
 	// What the last-result line says after each result, and its colour (ok, warn, bad).
@@ -920,8 +985,10 @@
 		fail: ["warn", (a, i) => `Failed: ${a.verb} · ${i.building}. Click to retry`],
 		busy: ["warn", () => "Still waiting for Torn's answer"],
 		mismatch: ["warn", (a, i) => `Page changed — Torn shows '${i.label}'. Click again`],
+		blocked: ["warn", (a, i) => `Torn won't allow it now: ${i.label}`],
+		refused: ["warn", (a, i) => `Torn did not act: ${i.seen}`],
 		unseen: ["warn", () => "Can't bring this target into view"],
-		noanswer: ["warn", () => "No answer from Torn, click again"],
+		noanswer: ["warn", () => "No answer from Torn yet — this target waits for it"],
 		late: ["ok", (a, i) => i.ok ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
 		moved: ["warn", () => "This target moved on — click again"],
 		"other-tab": ["warn", () => "Another tab is pressing — click again"],
@@ -963,15 +1030,19 @@
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
-			// Only these fields reach the log (and Copy log): never the key or the session token.
-			const list = readLog(), { error, seen, picker, outcome, ended, ms } = info;
-			list.push({ at: new Date().toISOString(), subID: a.subID, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
-			storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
+			// Only these fields reach the log (and Copy log): never the key or the session token. A press refused while
+			// another is under way ("busy") clicked nothing and is not logged.
+			if (result !== "busy") {
+				const list = readLog(), { error, seen, picker, outcome, ended, ms } = info;
+				list.push({ at: new Date().toISOString(), subID: a.subID, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
+				storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
+			}
 			const [tone, said] = SAID[result];
 			Panel.say(said(a, info), result === "late" && !info.ok ? "warn" : tone);
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
-		// Torn's reply to this press, the attempt (or dismiss) reply for its target and action, or null after 10 s.
+		// Torn's reply to this press, the attempt (or dismiss) reply for its target and action ({ refused } when Torn refused
+		// it), or null after 10 s.
 		answer(a) {
 			return new Promise((resolve) => {
 				const timer = setTimeout(() => { this.wait = null; resolve(null); }, ANSWER_MS);
@@ -1032,15 +1103,19 @@
 				cell.click(); // chooses the item in this row's picker: this press's one click, not a game action
 				return "chosen";
 			}
-			const ready = (r) => {
-				const b = button(r);
-				return !!b && b.getAttribute("aria-disabled") !== "true" && !b.disabled && (a.kind === "dismiss" || text(q(b, sel("title"))) === TITLE[a.kind]) &&
-					(!a.item || slotItem(r) === a.item);
-			};
+			// Torn's button for this action, with its item; ready when Torn has not disabled it.
+			const shows = (r) => { const b = button(r); return !!b && (a.kind === "dismiss" || text(q(b, sel("title"))) === TITLE[a.kind]) && (!a.item || slotItem(r) === a.item); };
+			const ready = (r) => shows(r) && button(r).getAttribute("aria-disabled") !== "true" && !button(r).disabled;
 			// Torn's button, ready; Torn's late answer to this target's last press stops the wait.
 			const found = await waitFor(() => { if (late.get(a.subID)?.entry) return true; const r = live(); return ready(r) && r; }, 1500);
 			const took = takeLate(a.subID, info);
 			if (took) return took;
+			// The right button, disabled by Torn (no nerve, in jail or hospital…, its reason in the aria-label): nothing is
+			// clicked and no miss is counted; the same step is pressed once Torn allows it.
+			if (!found && shows(live())) {
+				info.label = info.seen = button(live()).getAttribute("aria-label") || "disabled";
+				return "blocked";
+			}
 			// Checked again with no wait before the click: the same row and button, and the shared log as when the press was
 			// planned (a press by hand or in another tab since would make this one a step too many).
 			if (!found || live() !== found || !ready(found)) return mismatch();
@@ -1049,10 +1124,16 @@
 			late.delete(a.subID);
 			misses.delete(a.subID);
 			const at = monoNow(), reply = this.answer(a);
+			Pending.set(a); // nothing more is pressed on this target until Torn answers this commit
 			button(found).click(); // the press's one click, and its one game action
 			const entry = await reply;
+			if (entry?.refused) {
+				// Torn refused it and did nothing (its note is cleared): no miss; the same step stays.
+				Object.assign(info, { ended: "refused", seen: entry.refused, ms: Math.round(monoNow() - at) });
+				return "refused";
+			}
 			if (!entry) {
-				// Torn may still answer: watched for a minute, and the next press on this target looks too.
+				// Torn may still answer: watched for a minute (the target waits for it meanwhile, see planNow).
 				const note = { a, at, building: info.building };
 				late.set(a.subID, note);
 				setTimeout(() => { if (late.get(a.subID) === note) late.delete(a.subID); }, LATE_WATCH_MS);
@@ -1694,6 +1775,7 @@
 		}
 		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -3px; }
 	`;
+	const STYLE = CREST_CSS + BAR_CSS + LEDGER_CSS; // everything the bar mounts, in its one style element
 	const BRAND = `<div class="rrc-brand">${skull(30)}<span class="rrc-title"><span class="rrc-eyebrow">Ruthless Reborn</span><span class="rrc-name">Crimes · Arson</span></span></div>`;
 	const GEAR = `<button type="button" class="rrc-btn rrc-btn--icon rrc-settings rrc-gear" aria-label="Open settings">${icon("settings", 16)}</button>`;
 	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
@@ -1740,15 +1822,17 @@
 		},
 		say(text, tone = "") { Object.assign(this, { last: text, tone }); this.refresh(); },
 		mount(root) {
-			if (!document.getElementById("rrc-style")) {
-				const style = el("style");
+			let style = document.getElementById("rrc-style");
+			if (!style) {
+				style = el("style");
 				style.id = "rrc-style";
-				style.textContent = CREST_CSS + BAR_CSS + LEDGER_CSS;
 				document.head.appendChild(style);
 				const font = el("link");
 				Object.assign(font, { id: "rrc-font", rel: "stylesheet", href: CREST_FONT_URL });
 				document.head.appendChild(font);
 			}
+			// Always this version's: a style an older RR Crimes left on the page (another copy, an older version) is replaced.
+			if (style.textContent !== STYLE) style.textContent = STYLE;
 			if (!this.box?.isConnected) {
 				const box = el("div", "rrc-host rrc");
 				box.id = "rrc-bar";
@@ -1954,7 +2038,17 @@
 			// rule) is the member's doing, not a miss.
 			if (!b.matches(".rrc-go, .rrc-park")) Runner.opened = null;
 			// Left for you closes first: the click's own redraw shrinks the bar before the runner brings the row into view under it.
-			if (b.matches(".rrc-go, .rrc-park")) { const a = this.actionOf(b); if (a) { this.open = false; void Runner.click(a, b.dataset.step); } }
+			if (b.matches(".rrc-go, .rrc-park")) {
+				const a = this.actionOf(b);
+				if (a) {
+					this.open = false;
+					// Pressed with a key (no mouse: detail 0), "Open items" lets Torn focus its first item once its picker is drawn,
+					// where the member's next key would choose it: the focus comes back to this button after Torn has moved it.
+					const key = e.detail === 0 && "#rrc-bar " + (b.matches(".rrc-go") ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
+					void Runner.click(a, b.dataset.step).then((r) => key && r === "opened" &&
+						waitFor(() => document.activeElement?.closest?.(sel("itemSelector")), 1500).then(() => q(document, key)?.focus()));
+				}
+			}
 			else if (b.matches(".rrc-order__trigger")) this.setOrderOpen(!this.orderOpen);
 			else if (b.matches("[data-display]")) {
 				const d = display();
