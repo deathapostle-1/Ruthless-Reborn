@@ -30,7 +30,8 @@
 	const MATERIALS_URL = AUTH_API + "/v1/crimes/arson/materials";
 	const DATA_RETRY_MS = 60 * 1000; // recipes or prices that failed to load are tried again a minute later (the server's Retry-After)
 	const MATERIALS_REFRESH_MS = 60 * 60 * 1000; // the server re-reads Torn's prices hourly
-	const PROFIT_FLOOR = 5000; // Tom: only targets worth at least $5k profit per nerve are worked
+	const MATERIALS_KEEP_MS = 2 * 60 * 60 * 1000; // a failed refresh keeps the last good prices this long after they were read
+	const PROFIT_FLOOR = 5000; // project lead's rule: only targets worth at least $5k profit per nerve are worked
 	// Session timings follow the RR Script Auth server: a session ends five minutes after the
 	// membership check, and the server reuses that check for four minutes, so renewing sooner
 	// would only return a session with the same end time.
@@ -393,7 +394,15 @@
 	}
 
 	// The panel follows the gate: sign-in prompt, button off until the session is OK. Prices are read once signed in.
-	function onGateChange() { if (booted) Materials.wake(); Panel.refresh(); }
+	function onGateChange() { if (dataWanted) Materials.wake(); Panel.refresh(); }
+	// Recipes and prices are read only once a page this script drives (the Arson page) shows, not on every crimes page.
+	let dataWanted = false;
+	function wantData() {
+		if (dataWanted) return;
+		dataWanted = true;
+		void Recipes.load().then(() => Panel.refresh());
+		Materials.wake();
+	}
 
 	async function applyApiKey(value) {
 		if (apiKeyChanging) throw new Error("API key change already in progress");
@@ -421,16 +430,17 @@
 		Number.isSafeInteger(m.tornId) && typeof m.isTool === "boolean" && Number.isFinite(m.price) && m.price >= 0;
 
 	const Recipes = {
-		byName: new Map(), state: "loading",
-		// Takes a list only if every entry looks like a recipe; anything else counts as a failed read.
+		byName: new Map(), state: "loading", dropped: 0,
+		// Keeps the entries that look like recipes and drops the rest (their targets are left as "No recipe in the
+		// Ledger."). Only a clearly broken list counts as a failed read: not a list, under 200 or under 90% valid.
 		accept(list) {
-			if (!Array.isArray(list) || !list.length) return false;
-			if (!list.every(validRecipe)) return false;
-			this.byName = new Map(list.map((r) => [r.scenarioName.toLowerCase(), r]));
-			this.state = "ok";
+			if (!Array.isArray(list)) return false;
+			const good = list.filter(validRecipe);
+			if (good.length < 200 || good.length < list.length * 0.9) return false;
+			Object.assign(this, { byName: new Map(good.map((r) => [r.scenarioName.toLowerCase(), r])), dropped: list.length - good.length, state: "ok" });
 			return true;
 		},
-		// Read on every page load and kept nowhere; until a read works it is tried again every minute.
+		// Read on every Arson page load and kept nowhere; until a read works it is tried again every minute.
 		async load() {
 			try {
 				if (!this.accept(await requestJson({ url: RECIPES_URL }))) throw new Error("Invalid recipe list");
@@ -444,18 +454,19 @@
 	};
 
 	const Materials = {
-		byId: new Map(), state: "loading", fetchedAt: 0, busy: false, due: 0, timer: null,
+		byId: new Map(), state: "loading", fetchedAt: 0, goodAt: -Infinity, busy: false, due: 0, timer: null,
 		accept(data) {
 			const list = data?.materials;
 			if (!Array.isArray(list) || !list.length || !list.every(validMaterial) || !Number.isFinite(data.fetchedAt)) return false;
 			// Price 0 is the server's "Torn gave none". The item is kept (named, so a started target can finish) but marked
 			// unpriced: plan() starts no target that would use one up, as it would look free. A tool's price is never used.
 			const byId = new Map(list.map((m) => [m.id, { ...m, priced: m.isTool || m.price > 0 }]));
-			Object.assign(this, { byId, fetchedAt: data.fetchedAt, state: "ok" });
+			Object.assign(this, { byId, fetchedAt: data.fetchedAt, goodAt: nowMs(), state: "ok" });
 			return true;
 		},
-		// Members only: read while signed in, again every hour, and a minute after a failure. A failed read
-		// stops all pricing until one works, so nothing is worked on prices this page could not refresh.
+		// Members only: read while signed in, again every hour, and a minute after a failure. A failed read keeps the
+		// last good prices for up to 2 hours after they were read, so started targets go on; after that all pricing stops
+		// until a read works, so nothing is worked on prices this page could not refresh.
 		async load() {
 			if (this.busy || !Gate.pass()) return;
 			this.busy = true;
@@ -464,7 +475,7 @@
 				if (!this.accept(await requestJson({ url: MATERIALS_URL, headers: { Authorization: "Bearer " + Gate.token } }))) throw new Error("Invalid materials list");
 			} catch (e) {
 				log("materials", e);
-				this.state = "unavailable";
+				if (!(nowMs() - this.goodAt < MATERIALS_KEEP_MS)) this.state = "unavailable";
 				wait = Math.max(DATA_RETRY_MS, e?.retryAfter || 0);
 			} finally { this.busy = false; }
 			this.due = nowMs() + wait;
@@ -479,7 +490,7 @@
 
 	// ---- arson ----
 	const STEP_VERB = { evidence: "Plant", place: "Place", ignite: "Ignite with", stoke: "Stoke with", dampen: "Dampen with" };
-	// shortcut: evidence's real button title is unconfirmed; check it in Tom's run and adjust.
+	// shortcut: evidence's real button title is unconfirmed; check it in the first live test run and adjust.
 	const STEP_TITLE = { evidence: "Place", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen" };
 	const text = (e) => (e && e.textContent || "").trim();
 	// Profit per nerve as the Ledger shows it: rounded down to $100, in thousands, with any minus sign before the dollar sign.
@@ -493,19 +504,18 @@
 	const Arson = {
 		detect() { return document.querySelector(".arson-root"); },
 
-		readTargets(root) {
-			return qa(root, ".crime-option-sections").map((card) => {
-				const scenarioEl = q(card, sel("scenario"));
-				const commit = q(card, ".commit-button");
-				const label = commit?.getAttribute("aria-label") || "";
-				const scenario = text(scenarioEl), building = text(scenarioEl?.previousElementSibling);
-				return {
-					key: building + "|" + scenario, el: card, row: card.closest(".virtual-item") || card,
-					building, scenario, title: text(commit && q(commit, sel("title"))), label,
-					disabled: commit?.getAttribute("aria-disabled") === "true",
-					selected: slotItem(card),
-				};
-			});
+		readTargets(root) { return qa(root, ".crime-option-sections").map((card) => Arson.read(card)); },
+		read(card) {
+			const scenarioEl = q(card, sel("scenario"));
+			const commit = q(card, ".commit-button");
+			const label = commit?.getAttribute("aria-label") || "";
+			const scenario = text(scenarioEl), building = text(scenarioEl?.previousElementSibling);
+			return {
+				key: building + "|" + scenario, el: card, row: card.closest(".virtual-item") || card,
+				building, scenario, title: text(commit && q(commit, sel("title"))), label,
+				disabled: commit?.getAttribute("aria-disabled") === "true",
+				selected: slotItem(card),
+			};
 		},
 
 		recipeSteps(recipe) {
@@ -645,7 +655,7 @@
 		}
 		return changed;
 	}
-	// Counts Torn's answer to a: a success moves the target on, a fail marks the step for a retry (Tom: always retried).
+	// Counts Torn's answer to a: a success moves the target on, a fail marks the step for a retry (project lead's rule: always retried).
 	function settle(a, result) {
 		const st = loadState(), key = a.target.key;
 		if (result === "success") {
@@ -691,6 +701,9 @@
 	function readLog() {
 		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
 	}
+	// What Copy log copies: one JSON line per click record, after a line with how many Ledger entries this page dropped
+	// (the count only, never the entries).
+	const logText = () => [...(Recipes.dropped ? [{ recipesDropped: Recipes.dropped }] : []), ...readLog()].map((x) => JSON.stringify(x)).join("\n");
 
 	// Checks fn every 50 ms until it returns something truthy or ms pass. It only waits; it never presses.
 	function waitFor(fn, ms) {
@@ -708,6 +721,9 @@
 	const activeCrime = () => CRIMES.find((c) => c.detect()) || null;
 	// The row that now carries this target, found by key each time, since Torn may rebuild rows.
 	const findRow = (key) => activeCrime()?.readTargets(document).find((x) => x.key === key)?.row || null;
+	// The row of the card the bar aimed at while it is still in the page with the same key (twin rows share a key),
+	// else the first row with the key.
+	const rowOf = (t) => { const now = t.el?.isConnected ? activeCrime()?.read(t.el) : null; return now?.key === t.key ? now.row : findRow(t.key); };
 	const outcomes = (row) => qa(row, `${sel("outcomeWrapper")} .outcome-content`);
 	const sig = (o) => (o ? o.className + "|" + o.textContent : "");
 	const WIN = "crimes-outcome-success";
@@ -737,10 +753,10 @@
 	// counted, "moved" when another tab moved the target on meanwhile (its count stands, this answer is dropped), else "".
 	// It presses nothing, and drops the note either way, so an answer counts at most once.
 	function takeLate(key, info) {
-		const note = late[key], row = note && findRow(key), outcome = row ? answerIn(row, note.before) : "";
+		const note = late[key], row = note && rowOf(note.a.target), outcome = row ? answerIn(row, note.before) : "";
 		if (!outcome) return "";
 		delete late[key];
-		if (adoptCounts(key)) return "moved";
+		if (adoptCounts(key)) { info.ended = "late-moved"; return "moved"; }
 		Object.assign(info, { ended: "late", outcome, ms: Math.round(monoNow() - note.before.at) });
 		settle(note.a, outcome === WIN ? "success" : "fail");
 		return "late";
@@ -753,8 +769,9 @@
 			if (late[key] !== note) return stop(); // a later press, Reset, the Inquire cleanup or another tab's count
 			if (Runner.key === key) return; // a click on this target is under way: it takes the answer itself before pressing
 			const info = {}, took = takeLate(key, info);
-			if (took) stop();
-			if (took === "late") Runner.record(note.a, "late", info);
+			if (!took) return;
+			stop();
+			Runner.record(note.a, took, info); // "late", or "moved" (ended "late-moved"): one record either way
 		};
 		const watch = new MutationObserver(() => safe("late", check));
 		watch.observe(document.body, WATCH);
@@ -774,7 +791,7 @@
 				resolve(v);
 			};
 			const check = () => {
-				const row = findRow(a.target.key);
+				const row = rowOf(a.target);
 				// A collected target leaves the list; any other may only be re-rendering, so keep waiting.
 				if (!row) { if (a.kind === "collect") finish("success", "row-gone"); return; }
 				const outcome = answerIn(row, before);
@@ -795,7 +812,9 @@
 	// promised (same kind and item); otherwise null and nothing is pressed.
 	function replan(a) {
 		const crime = activeCrime(), p = crime && crime.plan(crime.readTargets(document), loadState(), order());
-		const now = p && [...p.queue, ...p.parked].find((x) => x.target.key === a.target.key);
+		const all = p ? [...p.queue, ...p.parked] : [];
+		const same = (x) => x.target.key === a.target.key;
+		const now = all.find((x) => same(x) && x.target.el === a.target.el) || all.find(same); // the aimed card first (twin rows share a key)
 		return now && now.kind === a.kind && now.item === a.item ? now : null;
 	}
 
@@ -809,13 +828,14 @@
 		noanswer: ["warn", () => "No answer from Torn, click again"],
 		late: ["ok", (a, i) => i.outcome === WIN ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
 		moved: ["warn", () => "Another tab moved this target on. Click again"],
+		"other-tab": ["warn", () => "Another tab is pressing — click again"],
 		skipped: ["warn", () => "Target gone, click again"],
 		error: ["bad", () => "Something went wrong — see Copy log"],
 	};
 
-	// One press at a time across the member's tabs (Web Locks): a lock another tab holds is not waited for, the click is
-	// busy. TornPDA has no Web Locks and goes on without.
-	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "busy")) : fn();
+	// One press at a time across the member's tabs (Web Locks): a lock another tab holds is not waited for, the click
+	// ends as "other-tab". TornPDA has no Web Locks and goes on without.
+	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "other-tab")) : fn();
 
 	const Runner = {
 		busy: false, key: null,
@@ -850,7 +870,7 @@
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
 		async run(a, info) {
-			const t = a.target, live = () => findRow(t.key);
+			const t = a.target, live = () => rowOf(t);
 			if (!Gate.pass() || !live()) return "skipped";
 			// A press that timed out on this step may have been answered since: count that answer and press nothing.
 			// If another tab moved the target on meanwhile, nothing is pressed either: the planned action is out of date.
@@ -868,6 +888,8 @@
 				if (misses[t.key].n >= 2) stuck[t.key] = { why: `Page didn't match (Torn shows '${info.seen}')`, sig: title + "|" + label };
 				return "mismatch";
 			};
+			// The pinned bar covers the top of the page: the row is brought into view clear of it.
+			live().style.scrollMarginTop = (Panel.box?.offsetHeight || 0) + 8 + "px";
 			live().scrollIntoView({ block: "center" });
 			if (a.item && slotItem(live()) !== a.item) {
 				q(live(), sel("itemButton"))?.click();
@@ -1209,6 +1231,7 @@
 		.rrc .rrc-last.rrc-ok { color: var(--rrc-ok); }
 		.rrc .rrc-last.rrc-warn { color: var(--rrc-close); }
 		.rrc .rrc-last.rrc-bad { color: var(--rrc-below); }
+		.rrc .rrc-logtext { display: block; width: 100%; min-height: 120px; margin: 0; padding: 8px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-sunken); color: var(--rrc-text); font: 11px/1.4 ui-monospace, Consolas, monospace; resize: vertical; -webkit-user-select: text; user-select: text; }
 		/* Phone: the main button gets the whole first control row; Order and the gear share the second. */
 		@container rrc (max-width: 640px) {
 			.rrc .rrc-target { display: none; }
@@ -1227,21 +1250,29 @@
 		draw() {
 			let crime = null, root = null;
 			for (const c of CRIMES) if ((root = c.detect())) { crime = c; break; }
+			if (crime) wantData();
 			const pass = !!crime && Gate.pass();
 			const targets = crime ? crime.readTargets(root) : [];
 			// Kept tidy whenever the crime page is up, signed in or not.
 			if (crime) { forgetInquired(targets); unstick(targets); }
-			this.plan = pass ? crime.plan(targets, loadState(), order()) : null;
-			const a = this.plan?.queue[0] || null;
+			const plan = pass ? crime.plan(targets, loadState(), order()) : null;
+			const a = plan?.queue[0] || null;
+			if (!crime) {
+				this.box?.remove();
+				Object.assign(this, { plan: null, box: null, html: "" });
+			} else {
+				const box = this.mount(root);
+				const html = pass ? this.body(a, plan) : this.gated();
+				// Taken only with the HTML built from it, so a throw while building leaves the button and what it presses as they were.
+				this.plan = plan;
+				if (html !== this.html) { // unchanged: leave the DOM alone
+					const focused = document.activeElement?.matches?.("#rrc-bar .rrc-go");
+					box.innerHTML = this.html = html;
+					if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
+				}
+			}
 			this.setAim(a?.target.el || null); // on the card: the row's own children would paint over its outline
 			this.drawSheet(a);
-			if (!crime) { this.box?.remove(); Object.assign(this, { box: null, html: "" }); return; }
-			const box = this.mount(root);
-			const html = pass ? this.body(a) : this.gated();
-			if (html === this.html) return; // unchanged: leave the DOM alone
-			const focused = document.activeElement?.matches?.("#rrc-bar .rrc-go");
-			box.innerHTML = this.html = html;
-			if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
 		},
 		setAim(card) {
 			if (card === this.aim && (!card || card.classList.contains("rrc-aim"))) return;
@@ -1296,8 +1327,8 @@
 		},
 		// Signed in (layout A): brand, readouts (Target, Step, Profit, Ready), controls (Order, the main button, the gear)
 		// and the band (Next, Burning, parked steps, Left for you, the last result). Reads state only, so the node suite calls it.
-		body(a) {
-			const p = this.plan, st = loadState(), o = order();
+		body(a, p = this.plan) {
+			const st = loadState(), o = order();
 			const recipe = a && Recipes.byName.get(a.target.scenario.toLowerCase());
 			const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe) : [];
 			const steps = all.some((s) => s.item === null) ? [] : all; // an item the server's list lacks: no half-named steps
@@ -1353,7 +1384,7 @@
 				`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div></section>` +
 				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">This page</h3><div class="rrc-key__actions">` +
 				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button><button type="button" class="rrc-btn rrc-btn--ghost rrc-reset">Reset aimed target</button></div>` +
-				`<p class="rrc-last" role="status"></p></section>` +
+				`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea></section>` +
 				`<p class="rrc-panel__section rrc-panel__version"><span>RR Crimes</span><span class="rrc-chip">v${VERSION}</span></p></div></section>`);
 			sheet.id = "rrc-settings";
 			// Closes only when the click began on the backdrop: a text-selection drag out of the key field must not close it.
@@ -1417,8 +1448,12 @@
 				forget(key); // an old press's answer must not count for the restarted recipe
 				this.say(`Reset: ${b.dataset.name} starts its recipe again`);
 			} else if (b.matches(".rrc-copy")) {
-				Promise.resolve().then(() => navigator.clipboard.writeText(readLog().map((x) => JSON.stringify(x)).join("\n")))
-					.then(() => this.say("Log copied", "ok"), () => this.say("Could not copy the log", "warn"));
+				const lines = logText(), shown = q(this.sheet, ".rrc-logtext");
+				Promise.resolve().then(() => navigator.clipboard.writeText(lines)).then(() => this.say("Log copied", "ok"), () => {
+					// No clipboard (some TornPDA webviews): the log is shown in the sheet, selected, to copy by hand.
+					if (shown.isConnected) { Object.assign(shown, { value: lines, hidden: false }); shown.focus(); shown.select(); }
+					this.say("Copy failed — select and copy the log below", "warn");
+				});
 			} else if (b.matches(".rrc-save")) void this.save();
 			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.refresh(); }
 			else if (b.matches(".rrc-gear")) this.openSettings();
@@ -1444,7 +1479,6 @@
 			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") { adoptCounts(); Panel.refresh(); } }));
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
-			void Recipes.load().then(() => Panel.refresh());
 		};
 		// Some script managers run scripts before the page has a <body>: start once it has one.
 		if (document.body && document.head) start();
