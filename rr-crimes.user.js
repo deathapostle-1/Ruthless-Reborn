@@ -36,6 +36,7 @@
 	const DATA_RETRY_MS = 60 * 1000; // recipes or prices that failed to load are tried again a minute later (the server's Retry-After)
 	const MATERIALS_REFRESH_MS = 60 * 60 * 1000; // the server re-reads Torn's prices hourly
 	const MATERIALS_KEEP_MS = 2 * 60 * 60 * 1000; // a failed refresh keeps the last good prices this long after they were read
+	const LIST_WAIT_MS = 15 * 1000; // Torn sends its target list on open and every 5 s: none by then means this browser cannot read it
 	const PROFIT_FLOOR = 5000; // project lead's rule: only targets worth at least $5k profit per nerve are worked
 	// Session timings follow the RR Script Auth server: a session ends five minutes after the
 	// membership check, and the server reuses that check for four minutes, so renewing sooner
@@ -45,7 +46,6 @@
 	const AUTH_EXPIRY_SKEW_MS = 15 * 1000;
 	const GATE_RETRY_MS = 60 * 1000; // server's failure cooldown and Retry-After
 	const API_KEY_STORAGE = "rr_crimes_api_key_v1";
-	const PROGRESS_STORAGE = "rr_crimes_progress_v1";
 	const ORDER_STORAGE = "rr_crimes_order_v1";
 	const LOG_STORAGE = "rr_crimes_log_v1";
 	const STORAGE_TIMEOUT_MS = 10 * 1000; // protected storage that does not answer counts as failed
@@ -401,10 +401,13 @@
 	// The panel follows the gate: sign-in prompt, button off until the session is OK. Prices are read once signed in.
 	function onGateChange() { if (dataWanted) Materials.wake(); Panel.refresh(); }
 	// Recipes and prices are read only once a page this script drives (the Arson page) shows, not on every crimes page.
-	let dataWanted = false;
+	// From then Torn's list is due within LIST_WAIT_MS.
+	let dataWanted = false, listDue = 0;
 	function wantData() {
 		if (dataWanted) return;
 		dataWanted = true;
+		listDue = nowMs() + LIST_WAIT_MS;
+		setTimeout(() => Panel.refresh(), LIST_WAIT_MS);
 		void Recipes.load().then(() => Panel.refresh());
 		Materials.wake();
 	}
@@ -430,8 +433,8 @@
 	// Torn's action ids (crimeID); 327 dismisses or abandons a target.
 	const ACTION = { prepare: 327, inquire: 328, breach: 329, plant: 330, place: 331, ignite: 332, stoke: 333, dampen: 334, collect: 335 };
 
-	// The Arson request a page request is: the list (typeID in its form body) or an attempt (ids in the URL). Anything
-	// else, other steps and other crimes, is null.
+	// The Arson request a page request is: the list (typeID in its form body), an attempt or a dismiss (step prepare,
+	// 327; ids in the URL). Anything else, other steps and other crimes, is null; so is an abandon, whose ids are in its body.
 	function arsonRequest(input, init) {
 		const p = new URL(typeof input === "string" ? input : input?.url || String(input), location.href).searchParams;
 		if (p.get("sid") !== "crimesData") return null;
@@ -441,9 +444,10 @@
 			const typeID = typeof body?.get === "function" ? body.get("typeID") : typeof body === "string" ? new URLSearchParams(body).get("typeID") : null;
 			return typeID === ARSON_TYPE ? { step } : null;
 		}
-		if (step !== "attempt" || p.get("typeID") !== ARSON_TYPE) return null;
+		if ((step !== "attempt" && step !== "prepare") || p.get("typeID") !== ARSON_TYPE) return null;
 		const crimeID = Number(p.get("crimeID")), subID = Number(p.get("value1")), item = p.get("value2") || "";
 		if (!Number.isSafeInteger(crimeID) || !Number.isSafeInteger(subID) || crimeID < 1 || subID < 1) return null;
+		if (step === "prepare" && crimeID !== ACTION.prepare) return null;
 		return { step, crimeID, subID, itemID: /^\d+$/.test(item) ? Number(item) : null };
 	}
 
@@ -503,10 +507,12 @@
 				}
 			} catch (e) { log("torn-data install", e); }
 		},
-		// One reply. A list replaces the targets; an attempt updates its target and goes in the action log.
+		// One reply. A list replaces the targets; an attempt updates its target and goes in the action log; so does a
+		// dismiss, whose reply is the job's final result with no list.
 		take(req, text) {
 			let DB;
 			try { DB = JSON.parse(text).DB; } catch (e) { return; }
+			if (req.step === "prepare") return void (DB?.outcome && !DB.uiError && this.answer(req, DB, null));
 			const list = DB?.crimesByType?.targets;
 			if (!Array.isArray(list) || DB.uiError) return;
 			// A list with no targets is ignored (what Torn sends in jail or hospital is not known): every target stays tracked until collected.
@@ -529,15 +535,19 @@
 			if (!outcome || Number(DB.lastSubCrimeIDByType) !== req.crimeID) return;
 			const raw = list.find((t) => Number(t.subID) === req.subID);
 			if (raw) this.targets.set(req.subID, tornTarget(raw));
+			this.answer(req, DB, raw);
+		},
+		// Torn's answer to one action, in the target's log, and "attempt" for it.
+		answer(req, DB, raw) {
 			// outcome.ID names Torn's story text, not the action, so the reply's second keeps two alike presses apart.
-			const entry = ActionLog.add(req.subID, `${req.crimeID}:${outcome.ID}:${DB.time}`,
-				{ crimeID: req.crimeID, itemID: req.itemID, at: Date.now(), result: outcome.result, damage: raw ? raw.damage ?? 0 : null });
+			const entry = ActionLog.add(req.subID, `${req.crimeID}:${DB.outcome.ID}:${DB.time}`,
+				{ crimeID: req.crimeID, itemID: req.itemID, at: Date.now(), result: DB.outcome.result, damage: raw ? raw.damage ?? 0 : null });
 			if (entry) this.emit("attempt", { subID: req.subID, entry, target: this.targets.get(req.subID) || null });
 		},
 	};
 
 	// ---- action-log ----
-	// Each target's actions, from Torn's attempt replies (presses by hand too), kept in this browser only and shared by its
+	// Each target's actions, from Torn's attempt and dismiss replies (presses by hand too), kept in this browser only and shared by its
 	// tabs through the script manager's store. A target's log is deleted when it leaves Torn's list; nothing is sent anywhere.
 	// Each target's log has its own key, so a tab writing one target never writes back another tab's older copy of a
 	// different target (the store reaches other tabs late). The index key lists the targets with a log: a race on it
@@ -645,8 +655,8 @@
 
 	// ---- arson ----
 	const STEP_VERB = { evidence: "Plant", place: "Place", ignite: "Ignite with", stoke: "Stoke with", dampen: "Dampen with" };
-	// shortcut: evidence's real button title is unconfirmed; check it in the first live test run and adjust.
-	const STEP_TITLE = { evidence: "Place", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen" };
+	// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
+	const won = (e) => e.result === "success" || e.result === "INQUIRED";
 	const text = (e) => (e && e.textContent || "").trim();
 	// Profit per nerve as the Ledger shows it: rounded down to $100, in thousands, with any minus sign before the dollar sign.
 	const usdK = (n) => { const k = Math.floor(n / 100) / 10; return (k < 0 ? "-$" : "$") + Math.abs(k).toFixed(1) + "k"; };
@@ -658,20 +668,6 @@
 
 	const Arson = {
 		detect() { return document.querySelector(".arson-root"); },
-
-		readTargets(root) { return qa(root, ".crime-option-sections").map((card) => Arson.read(card)); },
-		read(card) {
-			const scenarioEl = q(card, sel("scenario"));
-			const commit = q(card, ".commit-button");
-			const label = commit?.getAttribute("aria-label") || "";
-			const scenario = text(scenarioEl), building = text(scenarioEl?.previousElementSibling);
-			return {
-				key: building + "|" + scenario, el: card, row: card.closest(".virtual-item") || card,
-				building, scenario, title: text(commit && q(commit, sel("title"))), label,
-				disabled: commit?.getAttribute("aria-disabled") === "true",
-				selected: slotItem(card),
-			};
-		},
 
 		recipeSteps(recipe) {
 			const a = recipe.actions, out = [];
@@ -705,13 +701,11 @@
 
 		// 1.2.0. Pure: Torn's targets (TornData.targets, in Torn's list order), each target's action log and Torn's item
 		// stock (TornData.items) in, the next game action per target out. data says whether recipes and prices are in. Each
-		// action is one press of Torn's own. Every listed target not yet collected lands in exactly one of queue, parked,
+		// action is one press of Torn's own. Every listed target not yet collected or dismissed lands in exactly one of queue, parked,
 		// burning (a lit fire, nothing to press now), left (for the member) or waiting (no fire, nothing to press now).
 		plan({ targets, log, recipes, materials, items, order }) {
 			const data = Recipes.state !== "ok" ? "no-recipes" : Materials.state !== "ok" ? "no-prices" : "ok";
 			const burning = [], left = [], waiting = [], rows = [];
-			// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
-			const won = (e) => e.result === "success" || e.result === "INQUIRED";
 			// How many of an item the member can use: none when Torn lists none or marks it locked.
 			const stock = (tornId) => { const i = items.find((x) => x.itemID === tornId); return i && !i.locked ? i.total : 0; };
 			targets.forEach((t) => {
@@ -727,8 +721,8 @@
 					const retry = !!last && last.crimeID === crimeID && !won(last);
 					rows.push({ rank, ppn, action: { subID, kind, crimeID, itemID: null, item: null, verb: (retry ? "Retry: " : "") + verb, sub: "", nerve, retry, ...more } });
 				};
-				// Collected: finished, though Torn's list can show Collect a while longer (or, after the last target, until the next one).
-				if (entries.some((e) => e.crimeID === ACTION.collect && won(e))) return;
+				// Collected or dismissed: finished, though Torn's list can show it a while longer (or, after the last target, until the next one).
+				if (entries.some((e) => (e.crimeID === ACTION.collect && won(e)) || e.crimeID === ACTION.prepare)) return;
 				if (fire?.onScene) return later(); // nothing, not even a dismiss, while responders are on scene
 				// Failed (not enough or too much damage) and over: Torn's own dismiss clears it, spending nothing.
 				if (t.failReason && !t.actions.length) return act(0, "dismiss", ACTION.prepare, 0, "Dismiss", { sub: t.failReason });
@@ -757,7 +751,12 @@
 				}
 				if (inquire) return act(2, "inquire", inquire.crimeID, inquire.nerve, "Inquire");
 				if (breach) return act(1, "breach", breach.crimeID, breach.nerve, "Breach");
-				if (plant) return act(1, "plant", plant.crimeID, plant.nerve, "Plant evidence"); // Torn supplies the evidence item
+				if (plant) {
+					// The member's own evidence item is planted (Torn chooses which: the one it asks for), so it is checked like any step's.
+					const evidence = steps.find((s) => s.kind === "evidence");
+					if (evidence && stock(materials.get(evidence.resourceId).tornId) < 1) return skip("Out of " + evidence.item);
+					return act(1, "plant", plant.crimeID, plant.nerve, "Plant evidence");
+				}
 				// The log against the recipe: each successful Place, Ignite, Stoke or Dampen must be the next step, with its
 				// item. The Ledger's evidence step is Torn's Plant, above.
 				const todo = steps.filter((s) => s.kind !== "evidence");
@@ -783,158 +782,22 @@
 			else if (order === "profit") live.sort((a, b) => b.ppn - a.ppn);
 			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, waiting, data };
 		},
-
-		// 1.1.0, until the runner reads Torn's data. Pure: targets and saved state in, what to click next out.
-		planRows(targets, state, order) {
-			const data = Recipes.state !== "ok" ? "no-recipes" : Materials.state !== "ok" ? "no-prices" : "ok";
-			const burning = [], left = [], rows = [];
-			targets.forEach((t, index) => {
-				const skip = (why) => left.push({ target: t, why });
-				const act = (rank, ppn, a) => rows.push({ rank, ppn, index, action: { target: t, resourceId: null, item: null, sub: "", step: null, retry: false, ...a } });
-				if (/too much damage/i.test(t.label)) return skip("Failed: too much damage. Abandon it yourself.");
-				if (state.stuck[t.key]) return skip(state.stuck[t.key].why);
-				const recipe = Recipes.byName.get(t.scenario.toLowerCase());
-				const ppn = recipe && data === "ok" ? Arson.profitPerNerve(recipe) : 0;
-				// Collecting spends no items, so it needs no recipe, prices or floor; they only set its place in profit order.
-				if (t.title === "Collect" && !t.disabled) return act(0, ppn, { kind: "collect", verb: "Collect", title: "Collect", nerve: 2 });
-				if (t.title === "Collect") return void burning.push(t); // fire out, Torn not ready to pay: wait
-				// A lit fire with no count was lit outside this script: it is only watched, whatever its recipe or price says
-				// and whether or not they are in.
-				if ((t.title === "Stoke" || t.title === "Dampen") && state.progress[t.key] === undefined) return void burning.push(t);
-				if (data !== "ok") return; // held, never pressed, until recipes and prices are both in
-				if (!recipe) return skip("No recipe in the Ledger.");
-				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
-				const steps = Arson.recipeSteps(recipe);
-				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
-				// Price decides only whether to start a target. One with items already in it (a count, its fuel placed with
-				// Ignite live, or a lit fire with a count) is finished whatever prices say now, or those items are wasted.
-				const n = state.progress[t.key];
-				const started = t.title !== "Inquire" && (n > 0 || (t.title === "Ignite" && !t.disabled) || ((t.title === "Stoke" || t.title === "Dampen") && n !== undefined));
-				const unpriced = !started && steps.find((s) => !Materials.byId.get(s.resourceId).priced);
-				if (unpriced) return skip("No market price for " + unpriced.item);
-				if (!started && ppn <= 0) return skip("Ledger says this loses money.");
-				if (!started && ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve (${usdK(ppn)})`);
-				if (t.title === "Inquire") return act(2, ppn, { kind: "inquire", verb: "Inquire", title: "Inquire", nerve: 0 });
-				// Out of an item holds back only the recipe step; the target can still be collected.
-				if (state.outOf[t.key]) return skip("Out of " + state.outOf[t.key]);
-				let done = state.progress[t.key] ?? 0;
-				// The page beats the count: Ignite live means at least the ignite step; a lit fire (Stoke/Dampen) means ignition happened, never more.
-				const ignite = steps.findIndex((s) => s.kind === "ignite");
-				if (!t.disabled && t.title === "Ignite") done = Math.max(done, ignite);
-				else if (!t.disabled && (t.title === "Stoke" || t.title === "Dampen")) done = Math.max(done, ignite + 1);
-				const s = steps[done];
-				if (!s) return void burning.push(t);
-				const retry = state.failed[t.key] === done;
-				act(s.park ? 3 : 1, ppn, {
-					kind: s.kind, resourceId: s.resourceId, item: s.item, title: STEP_TITLE[s.kind], nerve: 5, step: done, retry,
-					verb: (retry ? "Retry: " : "") + STEP_VERB[s.kind] + " " + s.item, sub: s.of > 1 ? `${s.n} of ${s.of}` : "",
-				});
-			});
-			const live = rows.filter((r) => r.rank !== 3);
-			// Array sort is stable, so ties keep row order.
-			if (order === "stage") live.sort((a, b) => a.rank - b.rank);
-			else if (order === "profit") live.sort((a, b) => b.ppn - a.ppn);
-			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, data };
-		},
 	};
 	// The crimes this script can drive; the panel uses the first whose detect() returns its page root.
 	const CRIMES = [Arson];
 
 	// ---- runner ----
-	// Saved per target: progress = recipe steps done, failed = the step whose last try failed (it is retried).
-	// The rest lives only in this page, so a reload starts them afresh: outOf (a member who restocks gets the target
-	// back), stuck (left for the member after the page twice did not match, until its row shows something else), misses
-	// (mismatches in a row per key and step), late (a timed-out press's snapshot, per key and step, looked at for a
-	// minute), dirty (keys whose last write did not stick) and adopted (keys whose count came from another tab and that
-	// this page has not written since: never deleted by the Inquire cleanup, as this page's row may be out of date).
-	const outOf = {}, stuck = {}, misses = {}, late = {}, dirty = new Set(), adopted = new Set();
+	// What the button presses comes from Torn's data only: its list (TornData.targets, in Torn's order) and each target's
+	// action log, which Torn's replies fill (presses by hand and other tabs' too); the runner never writes that log. Kept
+	// only in this page: stuck (left for the member after the page twice did not match, until Torn's data plans something
+	// else for it), misses (mismatches in a row per target) and late (a press Torn did not answer in time, watched a minute).
+	const stuck = new Map(), misses = new Map(), late = new Map();
+	const ROW_PX = 51; // Torn draws each target as a 51 px row of its virtual list
+	const ANSWER_MS = 10 * 1000; // a press Torn has not answered by then is "no answer"
 	const LATE_WATCH_MS = 60 * 1000; // a press Torn did not answer in time is still watched this long for its answer
-	function readCounts() {
-		let saved = null;
-		try { saved = JSON.parse(storeGet(PROGRESS_STORAGE)); } catch (e) {}
-		return { progress: { ...saved?.progress }, failed: { ...saved?.failed } };
-	}
-	// This page's copy is the one that counts: it changes before storage is written, so a write that
-	// fails cannot make the next click repeat a step.
-	let counts = null;
-	function loadState() {
-		counts = counts || readCounts();
-		return { progress: counts.progress, failed: counts.failed, outOf, stuck };
-	}
-	// Writes this key's counts (and those of any key whose last write did not stick) on top of what is stored now, so
-	// another tab's targets are kept, then reads it back to learn whether the write stuck.
-	function saveCounts(key) {
-		const stored = readCounts(), keys = new Set([key, ...dirty]);
-		for (const k of keys) {
-			for (const part of ["progress", "failed"]) {
-				if (k in counts[part]) stored[part][k] = counts[part][k]; else delete stored[part][k];
-			}
-		}
-		const json = JSON.stringify(stored);
-		adopted.delete(key); // this page's own count from now on
-		storeSet(PROGRESS_STORAGE, json);
-		const kept = storeGet(PROGRESS_STORAGE) === json;
-		for (const k of keys) { if (kept) dirty.delete(k); else dirty.add(k); }
-	}
-	// Takes the stored counts of one key (or all) into this page, since another tab may have moved a target on.
-	// A dirty key keeps this page's counts: they are newer than storage. Returns whether anything changed.
-	function adoptCounts(only) {
-		const stored = readCounts(), st = loadState();
-		let changed = false;
-		for (const part of ["progress", "failed"]) {
-			for (const k of new Set([...Object.keys(stored[part]), ...Object.keys(st[part])])) {
-				if ((only !== undefined && k !== only) || dirty.has(k) || stored[part][k] === st[part][k]) continue;
-				changed = true;
-				adopted.add(k);
-				delete late[k]; // a timed-out press's answer no longer fits the adopted count
-				if (k in stored[part]) st[part][k] = stored[part][k]; else delete st[part][k];
-			}
-		}
-		return changed;
-	}
-	// Counts Torn's answer to a: a success moves the target on, a fail marks the step for a retry (project lead's rule: always retried).
-	function settle(a, result) {
-		const st = loadState(), key = a.target.key;
-		if (result === "success") {
-			delete st.failed[key];
-			delete stuck[key];
-			// A collected key starts fresh, so a later target with the same building and scenario does too.
-			if (a.kind === "collect") delete st.progress[key];
-			else if (a.kind === "inquire") st.progress[key] = 0;
-			else st.progress[key] = a.step + 1;
-		} else st.failed[key] = a.step;
-		saveCounts(key);
-	}
-	// Drops a target's counts and this page's notes on it (a late answer, out of an item, stuck, mismatches): it starts afresh.
-	function forget(key) {
-		const st = loadState();
-		for (const notes of [st.progress, st.failed, late, outOf, stuck, misses]) delete notes[key];
-		saveCounts(key);
-	}
-	// A target at Inquire has nothing in it. A count under its key was left by an earlier target that ended outside this
-	// script (collected or abandoned by hand, failed, expired) and would make this one look started, past the $5k floor.
-	function forgetInquired(targets) {
-		if (Runner.busy) return; // a press still waiting writes its own count, as with Reset
-		const st = loadState();
-		for (const t of targets) {
-			// Adopted from another tab: kept (the script's own Inquire writes 0 over a leftover anyway).
-			if (t.title !== "Inquire" || t.disabled || !(t.key in st.progress || t.key in st.failed) || adopted.has(t.key)) continue;
-			// A twin row (same building and scenario) past Inquire may own the count.
-			if (targets.some((o) => o.key === t.key && o.title !== "Inquire")) continue;
-			// Only a count unchanged since this page loaded or wrote it: one another tab wrote since is newer than
-			// this page, whose row may be out of date. A dirty key's count is this page's own and newer than storage.
-			const stored = readCounts();
-			if (!dirty.has(t.key) && (stored.progress[t.key] !== st.progress[t.key] || stored.failed[t.key] !== st.failed[t.key])) continue;
-			forget(t.key);
-		}
-	}
-	// A stuck target comes back once its row shows something other than what it showed when it got stuck.
-	function unstick(targets) {
-		for (const key of Object.keys(stuck)) {
-			const rows = targets.filter((t) => t.key === key);
-			if (rows.length && !rows.some((t) => t.title + "|" + t.label === stuck[key].sig)) { delete stuck[key]; delete misses[key]; }
-		}
-	}
+	// Torn's commit button title for each action.
+	const TITLE = { inquire: "Inquire", breach: "Breach", plant: "Plant", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen", collect: "Collect" };
+	let listSeen = false; // Torn's list has come: until then nothing is planned or pressed
 	function readLog() {
 		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
 	}
@@ -954,117 +817,86 @@
 		});
 	}
 
-	// The crime whose page this is: the first in CRIMES whose detect() finds its root.
-	const activeCrime = () => CRIMES.find((c) => c.detect()) || null;
-	// The row that now carries this target, found by key each time, since Torn may rebuild rows.
-	const findRow = (key) => activeCrime()?.readTargets(document).find((x) => x.key === key)?.row || null;
-	// The row of the card the bar aimed at while it is still in the page with the same key (twin rows share a key),
-	// else the first row with the key.
-	const rowOf = (t) => { const now = t.el?.isConnected ? activeCrime()?.read(t.el) : null; return now?.key === t.key ? now.row : findRow(t.key); };
-	const outcomes = (row) => qa(row, `${sel("outcomeWrapper")} .outcome-content`);
-	const sig = (o) => (o ? o.className + "|" + o.textContent : "");
-	const WIN = "crimes-outcome-success";
-	// What a row shows before the press. Torn keeps only the last two outcomes, so a count alone can stay flat.
-	const snapshot = (row) => {
-		const list = outcomes(row), last = list[list.length - 1];
-		return { row, nodes: new Set(list), count: list.length, last, newest: sig(last), label: q(row, ".commit-button")?.getAttribute("aria-label"), at: monoNow() };
-	};
-	// The result class (crimes-outcome-*) of the outcome Torn added after `before` was taken, or "" while there is none.
-	// The same row that still holds one of its old outcome elements: its newest is the answer if it is an element the row
-	// did not have, or its own newest changing in place; an older outcome redrawn is not. A new row, or one whose old
-	// elements were all redrawn, re-draws old outcomes as new elements, so there only more outcomes, or a changed newest
-	// with none dropped, counts. A removed newest is no answer.
-	function answerIn(row, before) {
-		const list = outcomes(row), newest = list[list.length - 1], changed = !!newest && sig(newest) !== before.newest;
-		const same = row === before.row && (!before.count || list.some((o) => before.nodes.has(o)));
-		const fresh = same ? (!before.nodes.has(newest) || (changed && newest === before.last)) && newest :
-			(list.length > before.count || (changed && list.length >= before.count)) && newest;
-		// Torn may draw an outcome before giving it its result class: until then there is no answer yet.
-		return (fresh && [...fresh.classList].find((c) => c.startsWith("crimes-outcome-"))) || "";
+	// A planned action as it stands: its kind, its item and how many replies its target's log holds.
+	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
+	// The plan for now, from Torn's data: empty until Torn's first list. A stuck target is in Left for you instead, until
+	// Torn's data plans something else for it.
+	function planNow() {
+		if (!listSeen) return { queue: [], parked: [], burning: [], left: [], waiting: [], data: "no-list" };
+		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items, order: order(), now: Date.now() });
+		for (const [subID, s] of stuck) {
+			const list = [p.queue, p.parked].find((l) => l.some((x) => x.subID === subID)), i = list ? list.findIndex((x) => x.subID === subID) : -1;
+			if (!list || sig(list[i]) !== s.sig) { stuck.delete(subID); misses.delete(subID); continue; }
+			list.splice(i, 1);
+			p.left.push({ subID, why: s.why, stuck: true });
+		}
+		return p;
 	}
-	// The whole body, not only .arson-root, so a root Torn swaps out mid-wait is still seen; class too, for a result class
-	// given after the outcome is drawn.
-	const WATCH = { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "class"] };
 
-	// Torn's answer to the press noted in late[key], if its row shows it now (the press's own wait had ended): "late" when
-	// counted, "moved" when another tab moved the target on meanwhile (its count stands, this answer is dropped), else "".
-	// It presses nothing, and drops the note either way, so an answer counts at most once.
-	function takeLate(key, info) {
-		const note = late[key], row = note && rowOf(note.a.target), outcome = row ? answerIn(row, note.before) : "";
-		if (!outcome) return "";
-		delete late[key];
-		if (adoptCounts(key)) { info.ended = "late-moved"; return "moved"; }
-		Object.assign(info, { ended: "late", outcome, ms: Math.round(monoNow() - note.before.at) });
-		settle(note.a, outcome === WIN ? "success" : "fail");
+	// A target's row, or null while Torn has not drawn it (Torn draws only the rows near the screen). Rows are matched by
+	// building and scenario; twins (alike in both) by Torn's list order when all are drawn, else by the row's own place
+	// in the list (index x 51 px), never by a guess.
+	const rowKey = (r) => { const s = q(r, sel("scenario")); return text(s?.previousElementSibling) + "|" + text(s); };
+	const rowTop = (r) => Number(/translateY\((-?[\d.]+)px\)/.exec(r.style.transform)?.[1]);
+	function rowOf(subID) {
+		const t = TornData.targets.get(subID);
+		if (!t) return null;
+		const key = t.building + "|" + t.scenario, ids = [...TornData.targets.keys()];
+		const twins = ids.filter((id) => { const x = TornData.targets.get(id); return x.building + "|" + x.scenario === key; });
+		const rows = qa(document, ".arson-root .virtual-item").filter((r) => rowKey(r) === key).sort((x, y) => rowTop(x) - rowTop(y));
+		if (twins.length === 1) return rows.length === 1 ? rows[0] : null;
+		if (rows.length === twins.length) return rows[twins.indexOf(subID)];
+		return rows.find((r) => rowTop(r) === ids.indexOf(subID) * ROW_PX) || null;
+	}
+	// Brings a target's row into the page and into view below the pinned bar. A row Torn has not drawn is scrolled to
+	// first, at its place down Torn's list; scrolling is not a game action.
+	async function bringRow(subID) {
+		if (!rowOf(subID)) {
+			const list = q(document, `.arson-root ${sel("virtualList")}`), index = [...TornData.targets.keys()].indexOf(subID);
+			if (!list || index < 0) return null;
+			window.scrollTo(0, list.getBoundingClientRect().top + window.scrollY + index * ROW_PX - window.innerHeight / 2);
+			if (!(await waitFor(() => rowOf(subID), 1500))) return null;
+		}
+		const row = rowOf(subID);
+		row.style.scrollMarginTop = (Panel.box?.offsetHeight || 0) + 8 + "px";
+		row.scrollIntoView({ block: "center" });
+		return rowOf(subID);
+	}
+
+	// Torn's late answer to a timed-out press, for the log.
+	const lateInfo = (note, entry) => ({ ended: "late", outcome: entry.result, ok: note.a.kind === "dismiss" || won(entry), ms: Math.round(monoNow() - note.at), building: note.building });
+	// Torn's late answer to this target's timed-out press, if it came while a click on the target was under way: that
+	// click counts it and presses nothing. Returns "late", or "" while there is none.
+	function takeLate(subID, info) {
+		const note = late.get(subID);
+		if (!note?.entry) return "";
+		late.delete(subID);
+		Object.assign(info, lateInfo(note, note.entry));
 		return "late";
 	}
-	// After a press Torn did not answer within the wait, its answer is looked for in the background, with no click.
-	function watchLate(key) {
-		const note = late[key];
-		const stop = () => { watch.disconnect(); clearTimeout(limit); };
-		const check = () => {
-			if (late[key] !== note) return stop(); // a later press, Reset, the Inquire cleanup or another tab's count
-			if (Runner.key === key) return; // a click on this target is under way: it takes the answer itself before pressing
-			const info = {}, took = takeLate(key, info);
-			if (!took) return;
-			stop();
-			Runner.record(note.a, took, info); // "late", or "moved" (ended "late-moved"): one record either way
-		};
-		const watch = new MutationObserver(() => safe("late", check));
-		watch.observe(document.body, WATCH);
-		const limit = setTimeout(stop, LATE_WATCH_MS);
-	}
-
-	// Torn's answer to a press: success, fail or noanswer, read from whichever row carries the target's key.
-	// Re-checked after every change on the page; the timers only end the wait. Notes how it ended in info for the log.
-	function awaitAnswer(a, before, info) {
-		return new Promise((resolve) => {
-			let done = false, grace = null;
-			const finish = (v, ended, outcome) => {
-				if (done) return;
-				done = true;
-				watch.disconnect(); clearTimeout(limit); clearTimeout(grace);
-				Object.assign(info, { ended, outcome, ms: Math.round(monoNow() - before.at) });
-				resolve(v);
-			};
-			const check = () => {
-				const row = rowOf(a.target);
-				// A collected target leaves the list; any other may only be re-rendering, so keep waiting.
-				if (!row) { if (a.kind === "collect") finish("success", "row-gone"); return; }
-				const outcome = answerIn(row, before);
-				if (outcome) return finish(outcome === WIN ? "success" : "fail", "outcome", outcome);
-				// Inquire and Collect may answer with only a new button: 1.5 s more for an outcome, then they count as
-				// done. A recipe step waits for its outcome up to the limit, so a slow answer is still counted.
-				if (!grace && (a.kind === "inquire" || a.kind === "collect") && q(row, ".commit-button")?.getAttribute("aria-label") !== before.label) {
-					grace = setTimeout(() => finish("success", "label"), 1500);
-				}
-			};
-			const watch = new MutationObserver(() => safe("answer", check));
-			watch.observe(document.body, WATCH);
-			const limit = setTimeout(() => finish("noanswer", "timeout"), 10000);
-			safe("answer", check);
-		});
-	}
-	// After counts from another tab are taken in: the same target's action now, if it still presses what the button
-	// promised (same kind and item); otherwise null and nothing is pressed.
-	function replan(a) {
-		const crime = activeCrime(), p = crime && crime.planRows(crime.readTargets(document), loadState(), order());
-		const all = p ? [...p.queue, ...p.parked] : [];
-		const same = (x) => x.target.key === a.target.key;
-		const now = all.find((x) => same(x) && x.target.el === a.target.el) || all.find(same); // the aimed card first (twin rows share a key)
-		return now && now.kind === a.kind && now.item === a.item ? now : null;
-	}
+	// Torn's replies: the answer to the press under way, or the late answer to one that timed out (counted at once,
+	// unless a click on that target is under way). Every list and reply redraws the bar.
+	TornData.on("list", () => { listSeen = true; Panel.refresh(); });
+	TornData.on("attempt", ({ subID, entry }) => {
+		const wait = Runner.wait, note = late.get(subID);
+		if (wait && wait.subID === subID && wait.crimeID === entry.crimeID) wait.done(entry);
+		else if (note && note.a.crimeID === entry.crimeID) {
+			if (Runner.subID === subID) note.entry = entry;
+			else { late.delete(subID); Runner.record(note.a, "late", lateInfo(note, entry)); }
+		}
+		Panel.refresh();
+	});
+	TornData.on("gone", (subID) => { stuck.delete(subID); misses.delete(subID); late.delete(subID); });
 
 	// What the last-result line says after each result, and its colour (ok, warn, bad).
 	const SAID = {
-		success: ["ok", (a) => `Done: ${a.verb} · ${a.target.building}`],
-		fail: ["warn", (a) => `Failed: ${a.verb} · ${a.target.building}. Click to retry`],
+		success: ["ok", (a, i) => `Done: ${a.verb} · ${i.building}`],
+		fail: ["warn", (a, i) => `Failed: ${a.verb} · ${i.building}. Click to retry`],
 		busy: ["warn", () => "Still waiting for Torn's answer"],
 		mismatch: ["warn", (a, i) => `Page changed — Torn shows '${i.label}'. Click again`],
-		out: ["warn", (a) => `Out of ${a.item}: left for you`],
 		noanswer: ["warn", () => "No answer from Torn, click again"],
-		late: ["ok", (a, i) => i.outcome === WIN ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
-		moved: ["warn", () => "Another tab moved this target on. Click again"],
+		late: ["ok", (a, i) => i.ok ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
+		moved: ["warn", () => "This target moved on — click again"],
 		"other-tab": ["warn", () => "Another tab is pressing — click again"],
 		skipped: ["warn", () => "Target gone, click again"],
 		error: ["bad", () => "Something went wrong — see Copy log"],
@@ -1075,93 +907,106 @@
 	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "other-tab")) : fn();
 
 	const Runner = {
-		busy: false, key: null,
-		// One member click in, at most one game action out: the commit button is pressed once, and only
-		// after the row shows exactly the verb and item the panel promised.
+		busy: false, subID: null, wait: null,
+		// One member click in, at most one game action out: Torn's button for the target is pressed once, and only after
+		// it shows exactly the action and item the panel promised.
 		async click(a) {
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
-			this.key = a.target.key;
+			this.subID = a.subID;
 			Panel.say("Working…");
-			const info = {};
+			const info = { building: TornData.targets.get(a.subID)?.building || "" };
 			let result;
 			try {
 				result = await pressLock(() => {
-					// Another tab may have moved this target on: take its counts, and go ahead only if the press is still the promised one.
-					const now = adoptCounts(a.target.key) ? replan(a) : a;
-					if (!now) return "moved";
+					// Torn's late answer to this target's last press may have come meanwhile: counted, nothing pressed.
+					const took = takeLate(a.subID, info);
+					if (took) return took;
+					// The plan may have moved on since the bar was drawn (a reply, another tab, a press by hand): only the promised press goes ahead.
+					const p = planNow(), now = [...p.queue, ...p.parked].find((x) => x.subID === a.subID);
+					if (!now || now.kind !== a.kind || now.itemID !== a.itemID) return "moved";
 					a = now;
 					return this.run(a, info);
 				});
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
-			finally { this.busy = false; this.key = null; }
+			finally { this.busy = false; this.subID = null; }
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
 			// Only these fields reach the log (and Copy log): never the key or the session token.
 			const list = readLog(), { error, seen, picker, outcome, ended, ms } = info;
-			list.push({ at: new Date().toISOString(), key: a.target.key, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
+			list.push({ at: new Date().toISOString(), subID: a.subID, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
 			storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
 			const [tone, said] = SAID[result];
-			Panel.say(said(a, info), result === "late" && outcome !== WIN ? "warn" : tone);
+			Panel.say(said(a, info), result === "late" && !info.ok ? "warn" : tone);
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
+		// Torn's reply to this press, the attempt (or dismiss) reply for its target and action, or null after 10 s.
+		answer(a) {
+			return new Promise((resolve) => {
+				const timer = setTimeout(() => { this.wait = null; resolve(null); }, ANSWER_MS);
+				this.wait = { subID: a.subID, crimeID: a.crimeID, done: (entry) => { clearTimeout(timer); this.wait = null; resolve(entry); } };
+			});
+		},
 		async run(a, info) {
-			const t = a.target, live = () => rowOf(t);
-			if (!Gate.pass() || !live()) return "skipped";
-			// A press that timed out on this step may have been answered since: count that answer and press nothing.
-			// If another tab moved the target on meanwhile, nothing is pressed either: the planned action is out of date.
-			if (late[t.key]?.step !== a.step) delete late[t.key];
-			let took = takeLate(t.key, info);
-			if (took) return took;
-			// Notes what Torn shows; the second mismatch in a row on this key and step leaves the target to the member,
-			// until its row shows something else (unstick).
+			if (!Gate.pass()) return "skipped";
+			const live = () => rowOf(a.subID);
+			// Torn's control for the action: its Dismiss beside a failed target's disabled button, else the commit button.
+			const button = (r) => r && q(r, a.kind === "dismiss" ? 'button[aria-label="Dismiss"]' : ".commit-button");
+			// Notes what Torn shows; the second mismatch in a row on the same planned action leaves the target to the member,
+			// until Torn's data plans something else for it.
 			const miss = () => {
-				const r = live(), b = r && q(r, ".commit-button"), title = text(b && q(b, sel("title"))), label = b?.getAttribute("aria-label") || "";
+				const b = button(live()), title = text(b && q(b, sel("title"))), label = b?.getAttribute("aria-label") || "";
 				info.label = label || "nothing";
 				info.seen = `${title} / ${info.label}`;
-				const m = misses[t.key];
-				misses[t.key] = { step: a.step, n: m && m.step === a.step ? m.n + 1 : 1 };
-				if (misses[t.key].n >= 2) stuck[t.key] = { why: `Page didn't match (Torn shows '${info.seen}')`, sig: title + "|" + label };
+				const s = sig(a), m = misses.get(a.subID), n = m && m.sig === s ? m.n + 1 : 1;
+				misses.set(a.subID, { sig: s, n });
+				if (n >= 2) stuck.set(a.subID, { why: `Page didn't match (Torn shows '${info.seen}')`, sig: s });
 				return "mismatch";
 			};
-			// The pinned bar covers the top of the page: the row is brought into view clear of it.
-			live().style.scrollMarginTop = (Panel.box?.offsetHeight || 0) + 8 + "px";
-			live().scrollIntoView({ block: "center" });
+			// A target Torn took away meanwhile is not a mismatch: nothing is pressed and nothing is noted.
+			const gone = () => (live() ? miss() : "skipped");
+			if (!(await bringRow(a.subID))) return "skipped";
 			if (a.item && slotItem(live()) !== a.item) {
-				q(live(), sel("itemButton"))?.click();
+				q(live(), sel("itemButton"))?.click(); // opening Torn's item picker is on-screen only, not a game action
 				const pick = await waitFor(() => qa(document, `${sel("itemCellWrap")} button`).find((b) => {
 					const label = b.getAttribute("aria-label") || "";
 					return label === a.item || label.startsWith(a.item + " ");
 				}), 1500);
 				info.picker = pick ? pick.getAttribute("aria-label") : "none";
-				if (!pick) return miss();
-				if (/\b0 owned/.test(info.picker)) { outOf[t.key] = a.item; return "out"; }
-				if (pick.getAttribute("aria-disabled") === "true") return miss();
+				if (!pick || pick.getAttribute("aria-disabled") === "true") return gone();
 				pick.click(); // choosing an item is on-screen only, not a game action
 			}
 			const ready = (r) => {
-				const b = r && q(r, ".commit-button");
-				return !!b && text(q(b, sel("title"))) === a.title && b.getAttribute("aria-disabled") !== "true" && (!a.item || slotItem(r) === a.item);
+				const b = button(r);
+				return !!b && b.getAttribute("aria-disabled") !== "true" && !b.disabled && (a.kind === "dismiss" || text(q(b, sel("title"))) === TITLE[a.kind]) &&
+					(!a.item || slotItem(r) === a.item);
 			};
 			const row = await waitFor(() => { const r = live(); return ready(r) && r; }, 1500);
 			// Checked again with no wait before the press, so the press goes to exactly what was checked.
-			if (!row || live() !== row || !ready(row)) return miss();
-			// The late answer may have come while the item was being chosen: still no press.
-			if ((took = takeLate(t.key, info))) return took;
-			const before = snapshot(row);
-			// This press replaces any earlier one on the key: its late answer and mismatch run are no longer looked for.
-			delete late[t.key];
-			delete misses[t.key];
-			q(row, ".commit-button").click(); // the click's one game action
-			const result = await awaitAnswer(a, before, info);
-			if (result === "noanswer") {
-				// Torn may still answer: watched in the background, and the next click on this step looks too (recipe steps only).
-				if (a.step !== null) { late[t.key] = { step: a.step, before, a }; watchLate(t.key); }
-				return result;
+			if (!row || live() !== row || !ready(row)) return gone();
+			// Torn's late answer may have come while the item was being chosen: still no press.
+			const took = takeLate(a.subID, info);
+			if (took) return took;
+			// This press replaces any earlier one on the target: its late answer and mismatch run are no longer looked for.
+			late.delete(a.subID);
+			misses.delete(a.subID);
+			const at = monoNow(), reply = this.answer(a);
+			button(row).click(); // the click's one game action
+			const entry = await reply;
+			if (!entry) {
+				// Torn may still answer: watched for a minute, and the next click on this target looks too.
+				const note = { a, at, building: info.building };
+				late.set(a.subID, note);
+				setTimeout(() => { if (late.get(a.subID) === note) late.delete(a.subID); }, LATE_WATCH_MS);
+				Object.assign(info, { ended: "timeout", ms: Math.round(monoNow() - at) });
+				return "noanswer";
 			}
-			settle(a, result);
-			return result;
+			Object.assign(info, { ended: "reply", outcome: entry.result, ms: Math.round(monoNow() - at) });
+			// A step this browser could not keep in its log would be offered again: the target is left for the member.
+			if (!ActionLog.get(a.subID).some((e) => e.id === entry.id)) stuck.set(a.subID, { why: "This browser did not save the step — finish by hand", sig: sig(a) });
+			// Torn's dismiss reply is the job's final result, not whether the dismiss worked.
+			return a.kind === "dismiss" || won(entry) ? "success" : "fail";
 		},
 	};
 
@@ -1489,10 +1334,7 @@
 			for (const c of CRIMES) if ((root = c.detect())) { crime = c; break; }
 			if (crime) wantData();
 			const pass = !!crime && Gate.pass();
-			const targets = crime ? crime.readTargets(root) : [];
-			// Kept tidy whenever the crime page is up, signed in or not.
-			if (crime) { forgetInquired(targets); unstick(targets); }
-			const plan = pass ? crime.planRows(targets, loadState(), order()) : null;
+			const plan = pass ? planNow() : null;
 			const a = plan?.queue[0] || null;
 			if (!crime) {
 				this.box?.remove();
@@ -1508,8 +1350,10 @@
 					if (focused) q(box, ".rrc-go")?.focus(); // keyboard users keep their place on the button they press over and over
 				}
 			}
-			this.setAim(a?.target.el || null); // on the card: the row's own children would paint over its outline
-			this.drawSheet(a);
+			// On the card, while Torn draws its row: the row's own children would paint over its outline.
+			const row = a && rowOf(a.subID);
+			this.setAim(row ? q(row, ".crime-option-sections") : null);
+			this.drawSheet();
 		},
 		setAim(card) {
 			if (card === this.aim && (!card || card.classList.contains("rrc-aim"))) return;
@@ -1563,53 +1407,63 @@
 				`<div class="rrc-band"><p class="rrc-gate" role="status"><span class="rrc-gate__icon">${icon(GATE_ICON[state], 16)}</span><span>${esc(text)}</span></p></div></section>`;
 		},
 		// Signed in (layout A): brand, readouts (Target, Step, Profit, Ready), controls (Order, the main button, the gear)
-		// and the band (Next, Burning, parked steps, Left for you, the last result). Reads state only, so the node suite calls it.
+		// and the band (Next, waiting on Torn, parked steps, Left for you, the last result). Reads state only, so the node suite calls it.
 		body(a, p = this.plan) {
-			const st = loadState(), o = order();
-			const recipe = a && Recipes.byName.get(a.target.scenario.toLowerCase());
-			const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe) : [];
+			const o = order(), named = (subID) => TornData.targets.get(subID) || { building: "", scenario: "" }, t = a && named(a.subID);
+			// A failed target's recipe and profit mean nothing any more: its Step and Profit show "—".
+			const recipe = t && a.kind !== "dismiss" && Recipes.byName.get(String(t.scenario).toLowerCase());
+			const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe).filter((s) => s.kind !== "evidence") : [];
 			const steps = all.some((s) => s.item === null) ? [] : all; // an item the server's list lacks: no half-named steps
-			const total = steps.length + 1; // the recipe's steps, then Collect
-			const at = !a ? 0 : a.kind === "collect" ? total : a.kind === "inquire" ? 0 : a.step + 1;
+			const total = steps.length + 1; // the recipe's steps (Torn's Plant aside), then Collect
+			// Recipe steps done: the target's successful Place, Ignite, Stoke and Dampen replies.
+			const done = a ? ActionLog.get(a.subID).filter((e) => STEP_KINDS.some((k) => ACTION[k] === e.crimeID) && won(e)).length : 0;
+			const at = !a ? 0 : a.kind === "collect" ? total : STEP_KINDS.includes(a.kind) ? done + 1 : 0;
 			const ppn = recipe && p.data === "ok" ? Arson.profitPerNerve(recipe) : null;
 			const cell = (label, value, sub = "", cls = "", title = "") => `<div class="rrc-cell${cls}"${title ? ` title="${esc(title)}"` : ""}><dt class="rrc-label">${label}</dt>` +
 				`<dd class="rrc-value"><b>${esc(value)}</b><span class="rrc-sub">${esc(sub)}</span></dd></div>`;
 			const readouts = `<dl class="rrc-readouts">${
-				cell("Target", a ? a.target.building : "—", a ? a.target.scenario : "", " rrc-target", a ? `${a.target.building} · ${a.target.scenario}` : "")}${
+				cell("Target", t ? t.building : "—", t ? t.scenario : "", " rrc-target", t ? `${t.building} · ${t.scenario}` : "")}${
 				cell("Step", a && steps.length ? `${at} of ${total}` : "—", a ? a.kind : "")}${
 				cell("Profit", ppn === null ? "—" : usdK(ppn), ppn === null ? "" : "per nerve")}${
 				cell("Ready", String(p.queue.length), p.queue.length === 1 ? "target" : "targets")}</dl>`;
 			const picker = `<label class="rrc-pick rrc-trigger"><span class="rrc-trigger__text"><span class="rrc-trigger__over">Order</span><select class="rrc-order">${
 				ORDERS.map(([v, label]) => `<option value="${v}"${v === o ? " selected" : ""}>${label}</option>`).join("")}</select></span>${icon("chevron", 14, "rrc-trigger__chev")}</label>`;
 			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go">${icon("flame", 16)}<span class="rrc-go__verb">${esc(a.verb)}</span>` +
-				`<span class="rrc-go__meta">${esc([a.target.building, a.sub, a.nerve + " nerve"].filter(Boolean).join(" · "))}</span></button>` :
+				`<span class="rrc-go__meta">${esc([t.building, a.sub, a.nerve + " nerve"].filter(Boolean).join(" · "))}</span></button>` :
 				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled>${icon("timer", 16)}<span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></button>`;
-			const reset = (t, more = "") => `<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-reset" data-key="${esc(t.key)}" data-name="${esc(t.building)}"${more} aria-label="Reset ${esc(t.building)}">Reset</button>`;
-			const resetIfCounted = (t) => (t.key in st.progress || t.key in st.failed ? reset(t) : "");
 			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
+			const notice = (text) => `<li class="rrc-notice">${icon("warn", 12)}<span>${text}</span></li>`;
 			const items = [];
-			// Recipes or prices not in: nothing is queued but Collect, and the band says which is missing.
-			if (p.data !== "ok") {
+			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect.
+			// The band says which.
+			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice("Can't read Torn's list in this browser — reload the page"));
+			else if (p.data !== "ok") {
 				const [what, state] = p.data === "no-recipes" ? ["Recipes", Recipes.state] : ["Prices", Materials.state];
-				items.push(state === "loading" ? li("timer", `<span>Loading ${what.toLowerCase()}…</span>`) : `<li class="rrc-notice">${icon("warn", 12)}<span>${what} unavailable — retrying</span></li>`);
+				items.push(state === "loading" ? li("timer", `<span>Loading ${what.toLowerCase()}…</span>`) : notice(`${what} unavailable — retrying`));
 			}
 			const next = p.queue[1];
-			if (next) items.push(li("check", `<span>Next: ${esc(next.verb)} · ${esc(next.target.building)}</span>`));
-			if (p.burning.length) items.push(li("timer", `<span>Burning:</span>${p.burning.map((t) => `<span>${esc(t.building)}</span>${resetIfCounted(t)}`).join("<span>·</span>")}`, " rrc-burning"));
+			if (next) items.push(li("check", `<span>Next: ${esc(next.verb)} · ${esc(named(next.subID).building)}</span>`));
+			// Burning fires and targets with nothing to press now: Torn moves them on.
+			const waiting = [...p.burning, ...p.waiting];
+			if (waiting.length) items.push(li("timer", `<span>Waiting on Torn: ${waiting.map((x) => esc(named(x.subID).building)).join(" · ")}</span>`, " rrc-waiting"));
 			p.parked.forEach((x, i) => {
-				const when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(x.target.scenario.toLowerCase())?.actions.stokeTime || "later");
-				items.push(li("flame", `<span>${esc(when)}: ${esc(x.target.building)} · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
-					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>${resetIfCounted(x.target)}`));
+				const n = named(x.subID), when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(String(n.scenario).toLowerCase())?.actions.stokeTime || "later");
+				items.push(li("flame", `<span>${esc(when)}: ${esc(n.building)} · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}">${x.kind === "dampen" ? "Dampen now" : "Stoke now"}</button>`));
 			});
 			if (p.left.length) items.push(li("info", `<span>Left for you: ${p.left.length}</span><button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide" : "Show"}</button>`));
-			const left = `<ul class="rrc-leftfor"${this.open ? "" : " hidden"}>${p.left.map((x) => `<li><span><b>${esc(x.target.building)}</b> · ${esc(x.target.scenario)}: ${esc(x.why)}</span>${
-				x.target.key in stuck ? reset(x.target, ' data-stuck="1"') : ""}</li>`).join("")}</ul>`;
+			// A stuck target's Reset tries its step again.
+			const left = `<ul class="rrc-leftfor"${this.open ? "" : " hidden"}>${p.left.map((x) => {
+				const n = named(x.subID);
+				return `<li><span><b>${esc(n.building)}</b> · ${esc(n.scenario)}: ${esc(x.why)}</span>${x.stuck ?
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-reset" data-sub="${x.subID}" data-name="${esc(n.building)}" aria-label="Reset ${esc(n.building)}">Reset</button>` : ""}</li>`;
+			}).join("")}</ul>`;
 			return `<section class="rrc-bar" aria-label="RR Crimes" data-readouts="some">${BRAND}${readouts}<div class="rrc-controls">${picker}${go}${GEAR}</div>` +
 				`<div class="rrc-band"><div class="rrc-row"><ul class="rrc-advice-list"${items.length ? "" : " hidden"}>${items.join("")}</ul></div>${left}` +
 				`<p class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</p></div></section>`;
 		},
-		// The gear's sheet (Attack Advisor's settings panel): the key and Save, the sign-in status, Copy log, Reset aimed
-		// target and the version. Opening it again only puts the cursor back in the key field.
+		// The gear's sheet (Attack Advisor's settings panel): the key and Save, the sign-in status, Copy log and the version.
+		// Opening it again only puts the cursor back in the key field.
 		openSettings() {
 			if (this.sheet?.isConnected) return q(this.sheet, ".rrc-key__input").focus();
 			const sheet = el("div", "rrc rrc-overlay", `<section class="rrc-panel" role="dialog" aria-modal="true" aria-labelledby="rrc-settings-title">` +
@@ -1620,7 +1474,7 @@
 				`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
 				`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div></section>` +
 				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">This page</h3><div class="rrc-key__actions">` +
-				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button><button type="button" class="rrc-btn rrc-btn--ghost rrc-reset">Reset aimed target</button></div>` +
+				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button></div>` +
 				`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea></section>` +
 				`<p class="rrc-panel__section rrc-panel__version"><span>RR Crimes</span><span class="rrc-chip">v${VERSION}</span></p></div></section>`);
 			sheet.id = "rrc-settings";
@@ -1632,7 +1486,7 @@
 			document.addEventListener("keydown", this.onEsc);
 			document.body.appendChild(sheet);
 			this.sheet = sheet;
-			this.drawSheet(this.plan?.queue[0] || null);
+			this.drawSheet();
 			q(sheet, ".rrc-key__input").focus();
 		},
 		onEsc: (e) => { if (e.key === "Escape") Panel.closeSettings(); },
@@ -1642,21 +1496,16 @@
 			document.removeEventListener("keydown", this.onEsc);
 			if (this.box) q(this.box, ".rrc-gear")?.focus();
 		},
-		// Keeps an open sheet's status, its Reset (the aimed target while it is on a recipe step) and its copy of the last
-		// result (the sheet covers the bar's on a phone) up to date.
-		drawSheet(a) {
+		// Keeps an open sheet's status and its copy of the last result (the sheet covers the bar's on a phone) up to date.
+		drawSheet() {
 			if (!this.sheet?.isConnected) return;
-			const [state, text] = this.access(), status = q(this.sheet, ".rrc-key__status"), reset = q(this.sheet, ".rrc-reset");
+			const [state, text] = this.access(), status = q(this.sheet, ".rrc-key__status");
 			const last = q(this.sheet, ".rrc-last"), tone = "rrc-last" + (this.tone ? " rrc-" + this.tone : "");
 			if (last.textContent !== this.last) last.textContent = this.last;
 			if (last.className !== tone) last.className = tone;
 			const say = this.note || (state === "nokey" ? "No API key set. Ruthless Reborn members only: paste your Torn API key (Public Access)." : text);
 			if (status.textContent !== say) status.textContent = say;
 			status.dataset.state = this.note ? (/^(Could not|Keys are)/.test(this.note) ? "bad" : "wait") : { ok: "ok", denied: "bad", unavailable: "bad", verifying: "wait" }[state] || "";
-			const t = a && a.kind !== "collect" && a.kind !== "inquire" ? a.target : null;
-			Object.assign(reset.dataset, { key: t?.key || "", name: t?.building || "" });
-			reset.disabled = !t;
-			reset.title = t ? `${t.building} starts its recipe again` : "Nothing aimed at a recipe step";
 		},
 		async save() {
 			const value = (this.sheet && q(this.sheet, ".rrc-key__input"))?.value.trim() || "";
@@ -1678,12 +1527,11 @@
 			if (b.matches(".rrc-go")) { if (p?.queue[0]) { this.open = false; void Runner.click(p.queue[0]); } }
 			else if (b.matches(".rrc-park")) { const a = p?.parked[Number(b.dataset.i)]; if (a) { this.open = false; void Runner.click(a); } }
 			else if (b.matches(".rrc-reset")) {
-				const key = b.dataset.key;
-				if (!key || Runner.busy) return; // a press still waiting would write its own count over the reset
-				// A stuck target retries its current step: only the mismatch notes go, its count stays.
-				if (b.dataset.stuck) { delete stuck[key]; delete misses[key]; return this.say(`Reset: ${b.dataset.name} tries its step again`); }
-				forget(key); // an old press's answer must not count for the restarted recipe
-				this.say(`Reset: ${b.dataset.name} starts its recipe again`);
+				// A stuck target tries its step again: only this page's mismatch notes go.
+				const subID = Number(b.dataset.sub);
+				stuck.delete(subID);
+				misses.delete(subID);
+				this.say(`Reset: ${b.dataset.name} tries its step again`);
 			} else if (b.matches(".rrc-copy")) {
 				const lines = logText(), shown = q(this.sheet, ".rrc-logtext");
 				Promise.resolve().then(() => navigator.clipboard.writeText(lines)).then(() => this.say("Log copied", "ok"), () => {
@@ -1704,14 +1552,16 @@
 			booted = true;
 			// 1.0.0 kept the recipes and their last fetch time under this key; 1.1.0 reads them live and never reads it.
 			storeDelete("rr_crimes_recipes_v1");
+			// 1.1.0 kept its recipe step counts under this key; 1.2.0 follows Torn's replies and never reads it.
+			storeDelete("rr_crimes_progress_v1");
 			let timer = null;
 			const later = () => { if (!timer) timer = setTimeout(() => { timer = null; Panel.refresh(); }, 150); };
 			// Torn re-renders the list as it answers and the bar follows; the bar's and its settings sheet's own changes
 			// are ignored so it never feeds itself. The timer only redraws the bar.
 			new MutationObserver((records) => { if (records.some((r) => !Panel.box?.contains(r.target) && !Panel.sheet?.contains(r.target))) later(); })
 				.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled"] });
-			// Back on this tab: another tab may have moved targets on meanwhile.
-			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") { adoptCounts(); Panel.refresh(); } }));
+			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
+			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.refresh(); }));
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
 		};
