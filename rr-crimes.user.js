@@ -639,12 +639,14 @@
 	};
 
 	// ---- action-log ----
-	// Each target's actions, from Torn's attempt and dismiss replies (presses by hand too), kept in this browser only and shared by its
-	// tabs through the script manager's store. A target's log is deleted when it leaves Torn's list; nothing is sent anywhere.
+	// Each target's actions, from Torn's attempt and dismiss replies (presses by hand too), and two notes planNow adds
+	// (fresh: seen here with nothing placed; off: off recipe for good), kept in this browser only and shared by its tabs
+	// through the script manager's store. A target's log is deleted when it leaves Torn's list; nothing is sent anywhere.
 	// Each target's log has its own key, so a tab writing one target never writes back another tab's older copy of a
 	// different target (the store reaches other tabs late). The index key lists the targets with a log: a race on it
 	// can only leave a subID out (its log is still deleted once its target leaves a tab's list) or keep a dropped one
-	// (dropped again at the next list); it never loses an action.
+	// (dropped again at the next list). Two tabs writing the same target's log at once (a reply in one, a note in the
+	// other) can lose one entry: a lost step then shows as Off recipe and the target is left to the member, the safe side.
 	const ACTIONS_STORAGE = "rr_crimes_actions_v1";
 	const readList = (k) => { try { const v = JSON.parse(storeGet(k)); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
 	const ActionLog = {
@@ -846,6 +848,9 @@
 				if (t.failReason && !t.actions.length) return act(0, "dismiss", ACTION.prepare, 0, "Dismiss", { sub: t.failReason });
 				if (collect) return act(0, "collect", collect.crimeID, collect.nerve, "Collect");
 				if (t.failReason) return later(); // no item goes into a failed job
+				// Once off recipe, always (planNow's note): a later Place here would make Torn's data look whole again, with the
+				// count wrong.
+				if (entries.some((e) => e.result === "off")) return skip("Off recipe — finish by hand");
 				// Past Inquire with no Inquire seen in this browser. Torn offers Ignite only after a Place and draws a fire only after
 				// an Ignite: with neither, nothing was placed, so it is worked as if its Inquire was seen here (Breach and Plant first,
 				// the floor and the stock check as it is not started). With either, items were placed and how many is unknown.
@@ -869,8 +874,10 @@
 					if (unpriced) return skip("No market price for " + unpriced.item);
 					if (ppn <= 0) return skip("Ledger says this loses money.");
 					if (ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve (${usdK(ppn)})`);
-					// No nerve goes into a target the member cannot finish: every item the recipe uses up, and one of each tool.
+					// No nerve goes into a target the member cannot finish: every item the recipe uses up, and one of each tool. The
+					// evidence only while Torn may still ask for its Plant (Inquire, Breach or Plant offered): past that it is planted.
 					const short = steps.find((s) => {
+						if (s.kind === "evidence" && !inquire && !breach && !plant) return false;
 						const m = materials.get(s.resourceId);
 						return stock(m.tornId) < (m.isTool ? 1 : steps.filter((x) => x.resourceId === s.resourceId).length);
 					});
@@ -915,10 +922,11 @@
 
 	// ---- runner ----
 	// What the button presses comes from Torn's data only: its list (TornData.targets, in Torn's order) and each target's
-	// action log, which Torn's replies fill (presses by hand and other tabs' too); the runner never writes that log. Each
-	// press of the button makes at most one click on Torn's page (project lead's rule). Kept only in this page: stuck (left
-	// for the member after the page twice did not match, until Torn's data plans something else for it), misses (mismatches
-	// in a row per target) and late (a press Torn did not answer in time, watched a minute).
+	// action log, which Torn's replies fill (presses by hand and other tabs' too); the runner adds only planNow's two notes
+	// (fresh, off), never a step. Each press of the button makes at most one click on Torn's page (project lead's rule).
+	// Kept only in this page: stuck (left for the member after the page twice did not match, until Torn's data plans
+	// something else for it), misses (mismatches in a row per target) and late (a press Torn did not answer in time,
+	// watched a minute).
 	const stuck = new Map(), misses = new Map(), late = new Map();
 	const ROW_PX = 51; // Torn draws each target as a 51 px row of its virtual list
 	const TWIN_GAP = 5; // twins (alike targets) nearer than this many rows in Torn's list are told apart only when all are drawn
@@ -988,6 +996,9 @@
 			if (note.at >= Pending.since && Date.now() - note.at < LATE_WATCH_MS) p.waiting.push({ subID });
 			else p.left.push({ subID, why: "Torn's answer never came — finish this target by hand" });
 		}
+		// Off recipe sticks (Arson.plan reads the note): written after the notes above, so a press still waiting for Torn's
+		// answer is never marked by its own reply's delay.
+		for (const l of p.left) if (l.why === "Off recipe — finish by hand") ActionLog.add(l.subID, "off", { crimeID: null, itemID: null, at: Date.now(), result: "off", damage: null });
 		return p;
 	}
 
@@ -1342,6 +1353,8 @@
 	];
 	const BAND_COLOR = { negative: "#f66", low: "#fa0", good: "#3c9", excellent: "#c9f", unknown: "#666" };
 	const PILL = { negative: "-", low: "$", good: "$$", excellent: "$$$", unknown: "?" };
+	// A band colour (#rgb) at this opacity: plain rgba, which every browser reads.
+	const tint = (c, a) => `rgba(${[...c.slice(1)].map((x) => parseInt(x + x, 16)).join(", ")}, ${a})`;
 	const MATERIAL_COLOR = { gasoline: "#d4694b", diesel: "#d7ce45", kerosene: "#5fa1e5", potassium_nitrate: "#aa9988", magnesium: "#c9c9c9",
 		thermite: "#aba872", oxygen: "#799f71", methane: "#6095c5", hydrogen: "#a49707" };
 	// The Ledger's bands, the same for every member: a loss, up to $5k, up to $10k and over $10k per nerve.
@@ -1440,6 +1453,9 @@
 				// The Ledger's building stats sit on the row's picture on the desktop layout; the phone's rows have no room.
 				const picture = q(card, ".crime-image"), stats = look && !q(card, sel("buildingAndResponderIcons")) ? buildingStats(t.building, d) : [];
 				own(card, "rrc-border", look && { sub: t.subID, band: look.band });
+				// The band's tint behind the building and scenario names: a data attribute on Torn's name block (a colour, no layout).
+				const name = q(card, sel("titleAndScenario")), band = look?.band;
+				if (name && name.dataset.rrcBand !== band) { if (band) name.dataset.rrcBand = band; else delete name.dataset.rrcBand; }
 				own(card, "rrc-stripe", look && { sub: t.subID, band: look.band, side: d.stripeLeft ? "left" : "right" });
 				own(q(card, sel("fireMeter")) || picture, "rrc-pill", look && { sub: t.subID, band: look.band }, look && PILL[look.band]);
 				own(picture, "rrc-bstats", stats.length > 0 && { sub: t.subID }, stats.map(chip).join(""));
@@ -1511,8 +1527,14 @@
 		.arson-root .crime-option-sections { position: relative; }
 		.arson-root [class*="fireMeter___"], .arson-root .crime-image { position: relative !important; }
 		${Object.entries(BAND_COLOR).map(([band, c]) => `.rrc[data-band="${band}"], .rrc [data-band="${band}"] { --rrc-band: ${c}; }`).join("\n\t\t")}
-		/* The band border: over the card's edge, inset, so Torn's 51 px rows keep their size and place; clicks pass through it. */
-		.rrc.rrc-border { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 4; box-shadow: inset 0 0 0 2px var(--rrc-band); pointer-events: none; }
+		/* The band ring, in OC Autopilot's look: a rounded 2 px ring and, in dark mode, a soft glow (inward: Torn's 51 px rows
+		   clip and overlap), 3 px inside the card so nothing reaches the next row. Over Torn's picture; clicks pass through it. */
+		.rrc.rrc-border { position: absolute; top: 3px; right: 3px; bottom: 3px; left: 3px; z-index: 4; border-radius: 6px; box-shadow: 0 0 0 2px var(--rrc-band); pointer-events: none; }
+		body.dark-mode .rrc.rrc-border { box-shadow: 0 0 0 2px var(--rrc-band), inset 0 0 10px -3px var(--rrc-band); }
+		/* The card the button presses next: a 3 px gold ring, a bright gold glow and a gold wash, over the stripe too. */
+		.arson-root .rrc-aim > .rrc.rrc-border { z-index: 6; box-shadow: 0 0 0 3px #C9A95C, inset 0 0 0 1px rgba(255, 255, 255, .45), inset 0 0 14px 2px rgba(201, 169, 92, .75); background: rgba(201, 169, 92, .16); }
+		/* The band's tint behind the names, as OC Autopilot tints a slot's header: strongest at the names, fading out. */
+		${Object.entries(BAND_COLOR).map(([band, c]) => `.arson-root [data-rrc-band="${band}"] { border-radius: 3px; background: linear-gradient(90deg, ${tint(c, 0.22)}, ${tint(c, 0)}); }`).join("\n\t\t")}
 		.rrc.rrc-stripe { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: 5px; background: var(--rrc-band); cursor: help; }
 		.rrc.rrc-stripe[data-side="left"] { right: auto; left: 0; }
 		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; padding: 2px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 10px; font-weight: 700; line-height: 1; letter-spacing: .04em; white-space: nowrap; cursor: help; user-select: none; }
@@ -1866,7 +1888,8 @@
 			.rrc .rrc-go { grid-column: 1 / -1; order: -1; min-width: 0; }
 			.rrc .rrc-order__trigger { width: 100%; }
 		}
-		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -7px; } /* inside the 2 px band border, 2 px apart: both show */
+		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -3px; } /* a card not decorated yet (prices not in) */
+		.rrc-aim:has(> .rrc-border) { outline: none !important; } /* decorated: its gold ring; a browser without :has keeps both */
 	`;
 	const STYLE = CREST_CSS + BAR_CSS + LEDGER_CSS; // everything the bar mounts, in its one style element
 	const BRAND = `<div class="rrc-brand">${skull(30)}<span class="rrc-title"><span class="rrc-eyebrow">Ruthless Reborn</span><span class="rrc-name">Crimes · Arson</span></span></div>`;
