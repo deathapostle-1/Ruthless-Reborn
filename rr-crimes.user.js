@@ -27,9 +27,11 @@
 	"use strict";
 	// The page's window in TornPDA (which has no unsafeWindow) and in script managers that run scripts in the page's world.
 	const PAGE = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
-	// One copy per page (TornPDA can inject a script twice): the mark is on the page itself, which every world shares.
+	// One copy per page (TornPDA can inject a script twice): the mark is on the page itself, which every world shares, and
+	// on the window too while the page has no <html> element yet.
 	const root = document.documentElement;
-	if (root?.dataset.rrCrimes) return;
+	if (root?.dataset.rrCrimes || PAGE.__rrCrimes) return;
+	PAGE.__rrCrimes = true;
 	if (root) root.dataset.rrCrimes = "1";
 
 	const VERSION = "1.2.1";
@@ -451,9 +453,10 @@
 
 	// Listens to a window's own fetch and XHR and hands each crimesData reply to deliver(request, text): the request as
 	// plain values (a form body cannot be passed between worlds) and the reply's text when it is of crime type `type`, null
-	// for other crimes. It reads a copy of each reply and swallows its own errors, so the page gets the same reply, at the
-	// same time, whatever happens here. It also runs in the page's own world, from its text: it uses nothing outside itself.
-	function listenTo(page, type, deliver) {
+	// for other crimes. The fetch wrapper carries `mark` (as __rrc), so the page's world can tell it is there. It reads a
+	// copy of each reply and swallows its own errors, so the page gets the same reply, at the same time, whatever happens
+	// here. It also runs in the page's own world, from its text: it uses nothing outside itself.
+	function listenTo(page, type, deliver, mark) {
 		const quiet = (fn) => { try { fn(); } catch (e) {} };
 		// What a request asked crimesData for, or null: the list sends its typeID in its form body, an action in its URL.
 		const asked = (input, body) => {
@@ -469,7 +472,7 @@
 		quiet(() => {
 			const pageFetch = page.fetch;
 			if (typeof pageFetch === "function") {
-				page.fetch = function (input, init) {
+				page.fetch = Object.defineProperty(function (input, init) {
 					const reply = pageFetch.apply(this, arguments);
 					quiet(() => {
 						const req = asked(input, init?.body);
@@ -477,7 +480,7 @@
 						if (req) reply.then((r) => { if (first(r)) return req.typeID === type ? r.clone().text().then((text) => deliver(req, text)) : deliver(req, null); }).catch(() => {});
 					});
 					return reply;
-				};
+				}, "__rrc", { value: mark });
 			}
 			const xhr = page.XMLHttpRequest?.prototype;
 			if (!xhr) return;
@@ -531,37 +534,58 @@
 		// story text and DB.time is whole seconds, so two alike presses in one second look the same.) No other tab sees this
 		// page's replies.
 		tab: Math.random().toString(36).slice(2, 10), replies: 0,
-		// How this page listens, for the bar and Copy log: the way (bridge, direct or none), whether it started, the
+		// How this page listens, for the bar and Copy log: the way (direct, bridge, sandbox or none); what the page-world
+		// checker did ("missing": no GM_addElement, "not added": the manager added nothing, "no answer": added but it never
+		// reported, as when the page blocks it, else what it reported: "direct" or "bridge"); the posts refused; the
 		// crimesData replies seen (any step or crime) and the Arson lists taken. Counts only, no personal data.
-		listen: { mode: "none", started: false, seen: 0, lists: 0 },
+		listen: { mode: "none", checker: "missing", rejected: 0, seen: 0, lists: 0 },
 		on(event, fn) { (this.listeners[event] = this.listeners[event] || []).push(fn); },
 		emit(event, arg) { for (const fn of this.listeners[event] || []) safe("torn-data " + event, () => fn(arg)); },
-		// Listens from the page's own world, one way only (both would log each reply twice). A script manager that runs
-		// scripts with saved settings in a world of their own, walled off from the page's fetch (Tampermonkey on Chromium
-		// and Firefox), has GM_addElement: a script it adds to the page listens there and posts each reply here (bridge).
-		// Without it (TornPDA) this script already runs in the page's world and listens itself (direct).
+		// Listens to the page's own fetch and XHR, one way only (both would log each reply twice).
+		// 1. Direct, as 1.2.0: this script wraps the fetch and XHR of its page window. That is the page's own where the
+		//    script runs in the page's world (TornPDA, and Tampermonkey when it puts scripts there).
+		// 2. Where the manager has GM_addElement, one script added to the page checks, in the page's own world, whether the
+		//    page's fetch is the direct wrapper. If it is, it reports "direct" and does nothing more. If not (Tampermonkey MV3
+		//    keeps scripts with saved settings in a world of their own, walled off from the page's fetch), it reports
+		//    "bridge", wraps the page's fetch and XHR there and posts each reply here. From then the direct wrap's replies
+		//    are ignored. If the checker is blocked or missing, the direct wrap carries on as in 1.2.0.
 		install() {
+			const token = "rrc-" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 			const deliver = (raw, text) => {
 				this.listen.seen++;
 				const req = arsonRequest(raw);
 				if (req && typeof text === "string") this.take(req, text);
 			};
 			try {
-				if (typeof GM_addElement !== "function") {
-					listenTo(PAGE, ARSON_TYPE, (raw, text) => safe("torn-data", () => deliver(raw, text)));
-					return void Object.assign(this.listen, { mode: "direct", started: true });
+				// shortcut: a Firefox script sandbox is not wrapped directly: its page cannot call the sandbox's wrappers and
+				// would lose its own requests; there only the checker's bridge (GM_addElement) can listen.
+				if (typeof exportFunction === "function") this.listen.mode = "sandbox";
+				else {
+					listenTo(PAGE, ARSON_TYPE, (raw, text) => safe("torn-data", () => this.listen.mode === "direct" && deliver(raw, text)), token);
+					this.listen.mode = "direct";
 				}
-				this.listen.mode = "bridge";
-				const token = "rrc-" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-				// Only this page's posts to itself with this page's token. (The manager's window can be a stand-in for the
-				// real one, so the sender is compared with the window the message came to.) A post with no request says
-				// the page's listener started.
+				if (typeof GM_addElement !== "function") return;
+				this.listen.checker = "no answer";
+				// Only this page's posts to itself, with this page's token, each newer than the last (a replayed post would be
+				// logged twice). The manager's window can be a stand-in for the real one, so the sender is compared with the
+				// window the message came to. Any other post carrying the key is refused and counted, and so is a reply when
+				// the checker did not report "bridge".
+				let last = 0;
 				window.addEventListener("message", (e) => safe("torn-data", () => {
-					if (e.source !== e.currentTarget || e.data?.rrc !== token) return;
-					if (e.data.req) deliver(e.data.req, e.data.text); else this.listen.started = true;
+					const d = e.data;
+					if (d?.rrc === undefined) return;
+					if (e.source !== e.currentTarget || d.rrc !== token || !(d.n > last)) return void this.listen.rejected++;
+					last = d.n;
+					if (d.mode === "direct" || d.mode === "bridge") Object.assign(this.listen, { checker: d.mode, mode: d.mode === "bridge" ? "bridge" : this.listen.mode });
+					else if (this.listen.mode === "bridge" && d.req) deliver(d.req, d.text);
+					else this.listen.rejected++;
 				}));
-				const post = `(req, text) => window.postMessage({ rrc: ${JSON.stringify(token)}, req, text }, location.origin)`;
-				GM_addElement("script", { textContent: `(${listenTo})(window, ${JSON.stringify(ARSON_TYPE)}, ${post}); (${post})(null, null);` });
+				const mark = JSON.stringify(token);
+				const checker = `{ const post = ((n) => (m) => window.postMessage({ rrc: ${mark}, n: ++n, ...m }, location.origin))(0);
+					if (window.fetch && window.fetch.__rrc === ${mark}) post({ mode: "direct" });
+					else { post({ mode: "bridge" }); (${listenTo})(window, ${JSON.stringify(ARSON_TYPE)}, (req, text) => post({ req, text }), ${mark}); } }`;
+				// At document-start the page has no <head> or <body> yet, where GM_addElement adds by default: the parent is named.
+				if (!GM_addElement(document.head || document.documentElement, "script", { textContent: checker })) this.listen.checker = "not added";
 			} catch (e) { log("torn-data install", e); }
 		},
 		// One reply. A list replaces the targets; an attempt updates its target and goes in the action log; so does a
@@ -903,11 +927,17 @@
 	// how many Ledger entries this page dropped (counts only, never the entries).
 	const logText = () => {
 		const l = TornData.listen;
-		return [{ listen: l.mode, started: l.started, repliesSeen: l.seen, listsTaken: l.lists }, ...(Recipes.dropped ? [{ recipesDropped: Recipes.dropped }] : []), ...readLog()]
-			.map((x) => JSON.stringify(x)).join("\n");
+		return [{ listen: l.mode, checker: l.checker, rejected: l.rejected, repliesSeen: l.seen, listsTaken: l.lists },
+			...(Recipes.dropped ? [{ recipesDropped: Recipes.dropped }] : []), ...readLog()].map((x) => JSON.stringify(x)).join("\n");
 	};
-	// The bar's note when Torn's list never came, e.g. "bridge: 0 Torn replies seen": which part failed.
-	const listenNote = () => { const l = TornData.listen; return `${l.mode}${l.started ? "" : ", not started"}: ${l.seen} Torn replies seen`; };
+	// The bar's note when Torn's list never came: which part failed, e.g. "listening directly, checker blocked by the page,
+	// 0 Torn replies seen" (a checker not added: the script manager refused it; added but silent: the page blocked it).
+	const listenNote = () => {
+		const l = TornData.listen;
+		const how = { direct: "listening directly", bridge: "listening from inside the page", sandbox: "not listening from this script sandbox", none: "not listening" }[l.mode];
+		const checker = l.rejected ? `, messages refused: ${l.rejected}` : l.checker === "not added" ? ", checker not added" : l.checker === "no answer" ? ", checker blocked by the page" : "";
+		return `${how}${checker}, ${l.seen} Torn replies seen`;
+	};
 
 	// Checks fn every 50 ms until it returns something truthy or ms pass. It only waits; it never presses.
 	function waitFor(fn, ms) {
