@@ -949,7 +949,7 @@
 	const ROW_PX = 51; // Torn draws each target as a 51 px row of its virtual list
 	const TWIN_GAP = 5; // twins (alike targets) nearer than this many rows in Torn's list are told apart only when all are drawn
 	const ANSWER_MS = 10 * 1000; // a press Torn has not answered by then is "no answer"
-	const LATE_WATCH_MS = 60 * 1000; // a press Torn did not answer in time is still watched this long for its answer
+	const LATE_WATCH_MS = 60 * 1000; // a press's answer is watched for until this long after the press, then counts as lost
 	// Torn's commit button title for each action.
 	const TITLE = { inquire: "Inquire", breach: "Breach", plant: "Plant", place: "Place", ignite: "Ignite", stoke: "Stoke", dampen: "Dampen", collect: "Collect" };
 	let listSeen = false; // Torn's list has come: until then nothing is planned or pressed
@@ -993,6 +993,20 @@
 	// has not answered waits for that answer, pressed no more, whichever page or tab made the press (a reload mid-step, or
 	// another tab's press: its reply is logged by whichever tab gets it). Only a minute after the press with no reply does
 	// the answer count as lost, and the target is left to the member for good (Dismiss and Collect still work on it).
+	// A commit's pending note whose reply is not in the log yet (logged by any tab), or null.
+	const awaiting = (subID) => {
+		const note = Pending.get(subID);
+		return note && !ActionLog.get(subID).slice(note.logLength).some((e) => e.crimeID === note.crimeID) ? note : null;
+	};
+	const markedLost = (subID) => ActionLog.get(subID).some((e) => e.id === "lost");
+	// The bar is redrawn when a waiting note goes stale, with no list or reply needed: one timer, for the earliest.
+	let wakeAt = 0, wakeTimer = 0;
+	const wakeIn = (ms) => {
+		if (wakeTimer && monoNow() + ms >= wakeAt) return;
+		clearTimeout(wakeTimer);
+		wakeAt = monoNow() + ms;
+		wakeTimer = setTimeout(() => { wakeTimer = 0; Panel.refresh(); }, ms);
+	};
 	function planNow() {
 		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], data });
 		if (!listSeen) return none("no-list");
@@ -1008,15 +1022,14 @@
 			p.left.push({ subID, why: s.why, stuck: true });
 		}
 		for (const subID of TornData.targets.keys()) {
-			const note = Pending.get(subID), lists = [p.queue, p.parked, p.burning, p.waiting, p.left];
-			// No note, or its reply is in the log already (logged by any tab).
-			if (!note || ActionLog.get(subID).slice(note.logLength).some((e) => e.crimeID === note.crimeID)) continue;
+			const note = awaiting(subID), lists = [p.queue, p.parked, p.burning, p.waiting, p.left];
+			if (!note) continue; // no note, or its reply is in the log already (logged by any tab)
 			const list = lists.find((l) => l.some((x) => x.subID === subID));
 			if (!list) continue; // finished
 			list.splice(list.findIndex((x) => x.subID === subID), 1);
 			// Stale by age alone (a note dated ahead of this PC's clock, as after the clock was set back, counts as stale).
 			const age = Date.now() - note.at;
-			if (age >= 0 && age < LATE_WATCH_MS) { p.waiting.push({ subID }); continue; }
+			if (age >= 0 && age < LATE_WATCH_MS) { p.waiting.push({ subID }); wakeIn(LATE_WATCH_MS - age + 50); continue; }
 			p.left.push({ subID, why: NEVER });
 			// Noted in the log for good (Arson.plan reads it), so a later reply with the same action id (a Place by hand) is never
 			// taken for this answer. The pending note goes only once the log holds that, so the target is never offered meanwhile.
@@ -1096,6 +1109,7 @@
 		const note = late.get(subID);
 		if (!note?.entry) return "";
 		late.delete(subID);
+		if (markedLost(subID)) return ""; // already left for good as "never came": not counted now
 		Object.assign(info, lateInfo(note, note.entry));
 		return "late";
 	}
@@ -1108,7 +1122,9 @@
 		const wait = Runner.wait, note = late.get(subID);
 		if (wait && wait.subID === subID && wait.crimeID === entry.crimeID) return wait.done(entry);
 		if (note && note.a.crimeID === entry.crimeID) {
-			if (Runner.subID === subID) note.entry = entry;
+			// A target already left for good as "never came" stays so: its late answer is not counted.
+			if (markedLost(subID)) late.delete(subID);
+			else if (Runner.subID === subID) note.entry = entry;
 			else { late.delete(subID); Runner.record(note.a, "late", lateInfo(note, entry)); }
 		}
 		Panel.refresh();
@@ -1261,10 +1277,11 @@
 				info.label = info.seen = button(live()).getAttribute("aria-label") || "disabled";
 				return "blocked";
 			}
-			// Checked again with no wait before the click: the same row and button, and the shared log as when the press was
-			// planned (a press by hand or in another tab since would make this one a step too many).
+			// Checked again with no wait before the click: the same row and button, the shared log as when the press was
+			// planned (a press by hand or in another tab since would make this one a step too many), and no other tab's commit
+			// on it still waiting for Torn's answer (TornPDA has no Web Locks). This press's own note is written after.
 			if (!found || live() !== found || !ready(found)) return mismatch();
-			if (sig(a) !== planned) return "moved";
+			if (sig(a) !== planned || awaiting(a.subID)) return "moved";
 			// This press replaces any earlier one on the target: its late answer and mismatch run are no longer looked for.
 			late.delete(a.subID);
 			misses.delete(a.subID);
@@ -1278,10 +1295,11 @@
 				return "refused";
 			}
 			if (!entry) {
-				// Torn may still answer: watched for a minute (the target waits for it meanwhile, see planNow).
+				// Torn may still answer: watched until a minute after the press, when its pending note goes stale (the target waits
+				// for it meanwhile, see planNow).
 				const note = { a, at, building: info.building };
 				late.set(a.subID, note);
-				setTimeout(() => { if (late.get(a.subID) === note) late.delete(a.subID); }, LATE_WATCH_MS);
+				setTimeout(() => { if (late.get(a.subID) === note) late.delete(a.subID); }, LATE_WATCH_MS - ANSWER_MS);
 				Object.assign(info, { ended: "timeout", ms: Math.round(monoNow() - at) });
 				return "noanswer";
 			}
@@ -1977,7 +1995,7 @@
 	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
 
 	const Panel = {
-		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, frame: 0,
+		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, frame: 0, clickOwed: false,
 		// Torn's changes and replies redraw the bar once per frame, however many come in it (a hidden tab draws when shown).
 		refresh() { if (booted && !this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; safe("panel", () => this.draw()); }); },
 		// At once: the member's own actions and each press's result, so the bar already shows the next step.
@@ -2067,7 +2085,18 @@
 					const b = e.target.closest?.(".rrc-go, .rrc-park");
 					if (b && e.isTrusted && e.button === 0 && !b.disabled) {
 						e.preventDefault();
-						window.addEventListener("mouseup", (u) => u.stopPropagation(), { capture: true, once: true });
+						// Only this press's own mouse-up, and its own click (onClick), are the bar's: the member's next pointer press
+						// anywhere ends both, as a mouse-up or click that never reaches the page (released over a disabled button or
+						// outside the window, or the button redrawn under it) would otherwise wait for the next one.
+						const stop = (u) => u.stopPropagation();
+						const end = () => {
+							for (const [type, fn] of [["mouseup", stop], ["pointerdown", end], ["mousedown", end]]) window.removeEventListener(type, fn, true);
+							this.clickOwed = false;
+						};
+						window.addEventListener("mouseup", stop, { capture: true, once: true });
+						window.addEventListener("pointerdown", end, true);
+						window.addEventListener("mousedown", end, true); // where there are no pointer events
+						this.clickOwed = true;
 						return safe("press", () => this.press(b));
 					}
 					// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses the key field).
@@ -2280,8 +2309,12 @@
 			// Any other button ends the picker run the last press opened: Torn closing that picker meanwhile (its click-outside
 			// rule) is the member's doing, not a miss.
 			if (!b.matches(".rrc-go, .rrc-park")) Runner.opened = null;
-			// A mouse or a tap pressed it as it went down (mount); a click with no mouse (detail 0: Enter or Space) presses here.
-			if (b.matches(".rrc-go, .rrc-park")) { if (e.detail === 0) this.press(b, true); }
+			// A mouse or a tap pressed it as it went down (mount), and that press's own click does nothing. A click with no
+			// mouse (detail 0: Enter or Space), or with no mousedown before it (a page script cancelled the pointerdown), presses.
+			if (b.matches(".rrc-go, .rrc-park")) {
+				if (e.detail > 0 && this.clickOwed) this.clickOwed = false;
+				else this.press(b, e.detail === 0);
+			}
 			else if (b.matches(".rrc-order__trigger")) this.setOrderOpen(!this.orderOpen);
 			else if (b.matches("[data-display]")) {
 				const d = display();
