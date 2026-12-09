@@ -689,13 +689,12 @@
 		},
 	};
 	// A commit this browser made whose reply has not come yet, one per target and shared by the tabs: until it comes the
-	// button presses nothing more on that target, and if it never comes the target is left to the member for good (planNow
-	// swaps the note for the log's "lost" note). Cleared by that target's reply for that action, or Torn's refusal; deleted
-	// with the target's log when it leaves Torn's list.
+	// button presses nothing more on that target, and if it has not come a minute after the press (whichever page made it)
+	// the target is left to the member for good (planNow swaps the note for the log's "lost" note). Cleared by that
+	// target's reply for that action, or Torn's refusal; deleted with the target's log when it leaves Torn's list.
 	// shortcut: a note whose target leaves Torn's list while no page is open stays in storage (a few bytes, never read again).
 	const PENDING_STORAGE = "rr_crimes_pending_v1";
 	const Pending = {
-		since: Date.now(), // this page's start: a note made before it (a reload mid-step) can never get its reply here
 		key: (subID) => PENDING_STORAGE + ":" + subID,
 		get(subID) { return stored(this.key(subID), (s) => { const v = parseJson(s); return v && typeof v === "object" ? v : null; }); },
 		set(a) { storeSet(this.key(a.subID), JSON.stringify({ subID: a.subID, crimeID: a.crimeID, logLength: ActionLog.get(a.subID).length, at: Date.now() })); },
@@ -991,9 +990,9 @@
 	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
 	// The plan for now, from Torn's data: empty until Torn's first list, and while Torn's latest list has no targets. A
 	// stuck target is in Left for you instead, until Torn's data plans something else for it. A target whose commit Torn
-	// has not answered waits for that answer, pressed no more; a minute after the press, or when the press was made before
-	// this page loaded, the answer counts as lost and the target is left to the member for good (Dismiss and Collect still
-	// work on it).
+	// has not answered waits for that answer, pressed no more, whichever page or tab made the press (a reload mid-step, or
+	// another tab's press: its reply is logged by whichever tab gets it). Only a minute after the press with no reply does
+	// the answer count as lost, and the target is left to the member for good (Dismiss and Collect still work on it).
 	function planNow() {
 		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], data });
 		if (!listSeen) return none("no-list");
@@ -1015,7 +1014,9 @@
 			const list = lists.find((l) => l.some((x) => x.subID === subID));
 			if (!list) continue; // finished
 			list.splice(list.findIndex((x) => x.subID === subID), 1);
-			if (note.at >= Pending.since && Date.now() - note.at < LATE_WATCH_MS) { p.waiting.push({ subID }); continue; }
+			// Stale by age alone (a note dated ahead of this PC's clock, as after the clock was set back, counts as stale).
+			const age = Date.now() - note.at;
+			if (age >= 0 && age < LATE_WATCH_MS) { p.waiting.push({ subID }); continue; }
 			p.left.push({ subID, why: NEVER });
 			// Noted in the log for good (Arson.plan reads it), so a later reply with the same action id (a Place by hand) is never
 			// taken for this answer. The pending note goes only once the log holds that, so the target is never offered meanwhile.
