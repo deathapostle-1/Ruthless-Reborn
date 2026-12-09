@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RR Crimes
 // @namespace    txm.private.rr-crimes
-// @version      1.2.0
+// @version      1.2.1
 // @author       TXM [1712536]
 // @description  One-button crime helper for Ruthless Reborn: Arson first
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/feat/rr-crimes/rr-crimes.user.js
@@ -17,6 +17,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_addElement
 // @grant        unsafeWindow
 // @connect      rr-script-auth.deathapostle1.workers.dev
 // @connect      balaclava.app
@@ -24,12 +25,14 @@
 
 (function() {
 	"use strict";
-	// The real page window, from the script manager's sandbox or in TornPDA (which has no unsafeWindow).
+	// The page's window in TornPDA (which has no unsafeWindow) and in script managers that run scripts in the page's world.
 	const PAGE = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
-	if (PAGE.__rrCrimes) return; // one copy per page (TornPDA can inject a script twice)
-	PAGE.__rrCrimes = true;
+	// One copy per page (TornPDA can inject a script twice): the mark is on the page itself, which every world shares.
+	const root = document.documentElement;
+	if (root?.dataset.rrCrimes) return;
+	if (root) root.dataset.rrCrimes = "1";
 
-	const VERSION = "1.2.0";
+	const VERSION = "1.2.1";
 	const AUTH_API = "https://rr-script-auth.deathapostle1.workers.dev";
 	const RECIPES_URL = "https://balaclava.app/arsonists-ledger/scenarios.json";
 	const MATERIALS_URL = AUTH_API + "/v1/crimes/arson/materials";
@@ -433,22 +436,70 @@
 	// Torn's action ids (crimeID); 327 dismisses or abandons a target.
 	const ACTION = { prepare: 327, inquire: 328, breach: 329, plant: 330, place: 331, ignite: 332, stoke: 333, dampen: 334, collect: 335 };
 
-	// The Arson request a page request is: the list (typeID in its form body), an attempt or a dismiss (step prepare,
-	// 327; ids in the URL). Anything else, other steps and other crimes, is null; so is an abandon, whose ids are in its body.
-	function arsonRequest(input, init) {
-		const p = new URL(typeof input === "string" ? input : input?.url || String(input), location.href).searchParams;
-		if (p.get("sid") !== "crimesData") return null;
-		const step = p.get("step");
-		if (step === "crimesList") {
-			const body = init?.body;
-			const typeID = typeof body?.get === "function" ? body.get("typeID") : typeof body === "string" ? new URLSearchParams(body).get("typeID") : null;
-			return typeID === ARSON_TYPE ? { step } : null;
-		}
-		if ((step !== "attempt" && step !== "prepare") || p.get("typeID") !== ARSON_TYPE) return null;
-		const crimeID = Number(p.get("crimeID")), subID = Number(p.get("value1")), item = p.get("value2") || "";
+	// The Arson request a crimesData request is, from the plain values listenTo() reads off it: the list, an attempt or a
+	// dismiss (step prepare, 327; ids in the URL). Anything else, other steps and other crimes, is null; so is an abandon,
+	// whose ids are in its body.
+	function arsonRequest(r) {
+		if (!r || r.typeID !== ARSON_TYPE) return null;
+		if (r.step === "crimesList") return { step: r.step };
+		if (r.step !== "attempt" && r.step !== "prepare") return null;
+		const crimeID = Number(r.crimeID), subID = Number(r.subID), item = r.itemID || "";
 		if (!Number.isSafeInteger(crimeID) || !Number.isSafeInteger(subID) || crimeID < 1 || subID < 1) return null;
-		if (step === "prepare" && crimeID !== ACTION.prepare) return null;
-		return { step, crimeID, subID, itemID: /^\d+$/.test(item) ? Number(item) : null };
+		if (r.step === "prepare" && crimeID !== ACTION.prepare) return null;
+		return { step: r.step, crimeID, subID, itemID: /^\d+$/.test(item) ? Number(item) : null };
+	}
+
+	// Listens to a window's own fetch and XHR and hands each crimesData reply to deliver(request, text): the request as
+	// plain values (a form body cannot be passed between worlds) and the reply's text when it is of crime type `type`, null
+	// for other crimes. It reads a copy of each reply and swallows its own errors, so the page gets the same reply, at the
+	// same time, whatever happens here. It also runs in the page's own world, from its text: it uses nothing outside itself.
+	function listenTo(page, type, deliver) {
+		const quiet = (fn) => { try { fn(); } catch (e) {} };
+		// What a request asked crimesData for, or null: the list sends its typeID in its form body, an action in its URL.
+		const asked = (input, body) => {
+			const p = new URL(typeof input === "string" ? input : input?.url || String(input), location.href).searchParams;
+			if (p.get("sid") !== "crimesData") return null;
+			const step = p.get("step");
+			const typeID = step !== "crimesList" ? p.get("typeID") : typeof body?.get === "function" ? body.get("typeID") :
+				typeof body === "string" ? new URLSearchParams(body).get("typeID") : null;
+			return { step, typeID, crimeID: p.get("crimeID"), subID: p.get("value1"), itemID: p.get("value2") };
+		};
+		// Each reply object is read once, even if the page is handed the same one twice.
+		const seen = new WeakSet(), first = (o) => !seen.has(o) && !!seen.add(o);
+		quiet(() => {
+			const pageFetch = page.fetch;
+			if (typeof pageFetch === "function") {
+				page.fetch = function (input, init) {
+					const reply = pageFetch.apply(this, arguments);
+					quiet(() => {
+						const req = asked(input, init?.body);
+						// A request that fails is the page's to see; this copy only drops it.
+						if (req) reply.then((r) => { if (first(r)) return req.typeID === type ? r.clone().text().then((text) => deliver(req, text)) : deliver(req, null); }).catch(() => {});
+					});
+					return reply;
+				};
+			}
+			const xhr = page.XMLHttpRequest?.prototype;
+			if (!xhr) return;
+			const open = xhr.open, send = xhr.send, urls = new WeakMap(), reqs = new WeakMap();
+			xhr.open = function (method, url) {
+				quiet(() => urls.set(this, url));
+				return open.apply(this, arguments);
+			};
+			// One listener per XHR; each send's reply is read once, with that send's request (an XHR can be used again).
+			xhr.send = function (body) {
+				quiet(() => {
+					const req = asked(urls.get(this), body);
+					reqs.set(this, req);
+					if (req && first(this)) this.addEventListener("load", () => quiet(() => {
+						const sent = reqs.get(this);
+						reqs.delete(this);
+						if (sent) deliver(sent, sent.typeID === type ? this.responseText : null);
+					}));
+				});
+				return send.apply(this, arguments);
+			};
+		});
 	}
 
 	// A target as the script keeps it, from Torn's entry for it.
@@ -480,49 +531,37 @@
 		// story text and DB.time is whole seconds, so two alike presses in one second look the same.) No other tab sees this
 		// page's replies.
 		tab: Math.random().toString(36).slice(2, 10), replies: 0,
+		// How this page listens, for the bar and Copy log: the way (bridge, direct or none), whether it started, the
+		// crimesData replies seen (any step or crime) and the Arson lists taken. Counts only, no personal data.
+		listen: { mode: "none", started: false, seen: 0, lists: 0 },
 		on(event, fn) { (this.listeners[event] = this.listeners[event] || []).push(fn); },
 		emit(event, arg) { for (const fn of this.listeners[event] || []) safe("torn-data " + event, () => fn(arg)); },
-		// Listens to the page's own fetch and XHR. It reads a copy of each reply and swallows its own errors, so the page
-		// gets the same reply, at the same time, whatever happens here; if listening cannot be set up, the page is left as it was.
+		// Listens from the page's own world, one way only (both would log each reply twice). A script manager that runs
+		// scripts with saved settings in a world of their own, walled off from the page's fetch (Tampermonkey on Chromium
+		// and Firefox), has GM_addElement: a script it adds to the page listens there and posts each reply here (bridge).
+		// Without it (TornPDA) this script already runs in the page's world and listens itself (direct).
 		install() {
-			// shortcut: Firefox's script sandbox (exportFunction present) is not listened to, as its page cannot call plain
-			// wrappers and would lose its own requests; wrap with exportFunction if members play on Firefox.
-			if (typeof exportFunction === "function") return;
+			const deliver = (raw, text) => {
+				this.listen.seen++;
+				const req = arsonRequest(raw);
+				if (req && typeof text === "string") this.take(req, text);
+			};
 			try {
-				// Each reply object is read once, even if the page is handed the same one twice.
-				const page = PAGE, pageFetch = page.fetch, seen = new WeakSet(), first = (o) => !seen.has(o) && !!seen.add(o);
-				if (typeof pageFetch === "function") {
-					page.fetch = function (input, init) {
-						const reply = pageFetch.apply(this, arguments);
-						safe("torn-data", () => {
-							const req = arsonRequest(input, init);
-							// A request that fails is the page's to see; this copy only drops it.
-							if (req) reply.then((r) => (first(r) ? r.clone().text() : null)).then((text) => text != null && safe("torn-data", () => TornData.take(req, text)), () => {});
-						});
-						return reply;
-					};
+				if (typeof GM_addElement !== "function") {
+					listenTo(PAGE, ARSON_TYPE, (raw, text) => safe("torn-data", () => deliver(raw, text)));
+					return void Object.assign(this.listen, { mode: "direct", started: true });
 				}
-				const xhr = page.XMLHttpRequest?.prototype;
-				if (xhr) {
-					const open = xhr.open, send = xhr.send, urls = new WeakMap(), reqs = new WeakMap();
-					xhr.open = function (method, url) {
-						safe("torn-data", () => urls.set(this, url));
-						return open.apply(this, arguments);
-					};
-					// One listener per XHR; each send's reply is read once, with that send's request (an XHR can be used again).
-					xhr.send = function (body) {
-						safe("torn-data", () => {
-							const req = arsonRequest(urls.get(this), { body });
-							reqs.set(this, req);
-							if (req && first(this)) this.addEventListener("load", () => safe("torn-data", () => {
-								const sent = reqs.get(this);
-								reqs.delete(this);
-								if (sent) TornData.take(sent, this.responseText);
-							}));
-						});
-						return send.apply(this, arguments);
-					};
-				}
+				this.listen.mode = "bridge";
+				const token = "rrc-" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+				// Only this page's posts to itself with this page's token. (The manager's window can be a stand-in for the
+				// real one, so the sender is compared with the window the message came to.) A post with no request says
+				// the page's listener started.
+				window.addEventListener("message", (e) => safe("torn-data", () => {
+					if (e.source !== e.currentTarget || e.data?.rrc !== token) return;
+					if (e.data.req) deliver(e.data.req, e.data.text); else this.listen.started = true;
+				}));
+				const post = `(req, text) => window.postMessage({ rrc: ${JSON.stringify(token)}, req, text }, location.origin)`;
+				GM_addElement("script", { textContent: `(${listenTo})(window, ${JSON.stringify(ARSON_TYPE)}, ${post}); (${post})(null, null);` });
 			} catch (e) { log("torn-data install", e); }
 		},
 		// One reply. A list replaces the targets; an attempt updates its target and goes in the action log; so does a
@@ -541,8 +580,11 @@
 			if (!Array.isArray(list) || DB.uiError) return;
 			// A list with no targets is ignored (what Torn sends in jail or hospital is not known): every target stays tracked until
 			// collected. It still says that Torn's list came, with nothing in it ("empty"), until a list with targets comes.
-			if (req.step === "crimesList" && !list.length) { this.empty = true; return this.emit("empty"); }
-			if (req.step === "crimesList") this.empty = false;
+			if (req.step === "crimesList") {
+				this.listen.lists++;
+				this.empty = !list.length;
+				if (this.empty) return this.emit("empty");
+			}
 			if (Number.isFinite(DB.time)) this.offset = Date.now() - DB.time * 1000; // as Torn times its fires
 			if (Array.isArray(DB.crimesByType.availableItems)) this.items = DB.crimesByType.availableItems;
 			if (req.step === "crimesList") {
@@ -857,9 +899,15 @@
 	function readLog() {
 		try { const list = JSON.parse(storeGet(LOG_STORAGE)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
 	}
-	// What Copy log copies: one JSON line per click record, after a line with how many Ledger entries this page dropped
-	// (the count only, never the entries).
-	const logText = () => [...(Recipes.dropped ? [{ recipesDropped: Recipes.dropped }] : []), ...readLog()].map((x) => JSON.stringify(x)).join("\n");
+	// What Copy log copies: one JSON line per click record, after a line with how this page listens to Torn and one with
+	// how many Ledger entries this page dropped (counts only, never the entries).
+	const logText = () => {
+		const l = TornData.listen;
+		return [{ listen: l.mode, started: l.started, repliesSeen: l.seen, listsTaken: l.lists }, ...(Recipes.dropped ? [{ recipesDropped: Recipes.dropped }] : []), ...readLog()]
+			.map((x) => JSON.stringify(x)).join("\n");
+	};
+	// The bar's note when Torn's list never came, e.g. "bridge: 0 Torn replies seen": which part failed.
+	const listenNote = () => { const l = TornData.listen; return `${l.mode}${l.started ? "" : ", not started"}: ${l.seen} Torn replies seen`; };
 
 	// Checks fn every 50 ms until it returns something truthy or ms pass. It only waits; it never presses.
 	function waitFor(fn, ms) {
@@ -1920,7 +1968,7 @@
 			if (this.pyro) items.push(notice("Arsonist's Ledger detected — RR Crimes includes its features; please switch the Ledger off"));
 			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect.
 			// The band says which.
-			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice("Can't read Torn's list in this browser — reload the page"));
+			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice(`Can't read Torn's list in this browser — reload the page (${listenNote()})`));
 			else if (p.data === "no-targets") items.push(li("info", "<span>No arson targets right now</span>"));
 			else if (p.data !== "ok") {
 				const [what, state] = p.data === "no-recipes" ? ["Recipes", Recipes.state] : ["Prices", Materials.state];
