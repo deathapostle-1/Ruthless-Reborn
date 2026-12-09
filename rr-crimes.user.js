@@ -141,14 +141,27 @@
 	}
 
 	function storeSet(k, v) {
+		memo?.delete(k);
 		try { if (typeof GM_setValue === "function") GM_setValue(k, v); } catch (e) {}
 		try { localStorage.setItem(k, v); } catch (e) {}
 	}
 
 	function storeDelete(k) {
+		memo?.delete(k);
 		try { if (typeof GM_deleteValue === "function") GM_deleteValue(k); } catch (e) {}
 		try { localStorage.removeItem(k); } catch (e) {}
 	}
+
+	// One drawing or planning pass (inPass) reads and parses each stored key once; this tab's writes drop that copy. Nothing
+	// is kept between passes, so the next pass always sees another tab's writes, and a press's checks outside a pass read fresh.
+	let memo = null;
+	const inPass = (fn) => { if (memo) return fn(); memo = new Map(); try { return fn(); } finally { memo = null; } };
+	const stored = (k, parse) => {
+		if (!memo) return parse(storeGet(k));
+		if (!memo.has(k)) memo.set(k, parse(storeGet(k)));
+		return memo.get(k);
+	};
+	const parseJson = (s) => { try { return JSON.parse(s); } catch (e) { return null; } };
 
 	// Protected storage: TornPDA's own store, else the script manager's (GM_* or GM.*). A store that
 	// does not answer within STORAGE_TIMEOUT_MS counts as failed.
@@ -639,16 +652,17 @@
 	};
 
 	// ---- action-log ----
-	// Each target's actions, from Torn's attempt and dismiss replies (presses by hand too), and two notes planNow adds
-	// (fresh: seen here with nothing placed; off: off recipe for good), kept in this browser only and shared by its tabs
-	// through the script manager's store. A target's log is deleted when it leaves Torn's list; nothing is sent anywhere.
+	// Each target's actions, from Torn's attempt and dismiss replies (presses by hand too), and three notes planNow adds
+	// (fresh: seen here with nothing placed; off: off recipe for good; lost: Torn's answer to a press never came, for good),
+	// kept in this browser only and shared by its tabs through the script manager's store. A target's log is deleted when
+	// it leaves Torn's list; nothing is sent anywhere.
 	// Each target's log has its own key, so a tab writing one target never writes back another tab's older copy of a
 	// different target (the store reaches other tabs late). The index key lists the targets with a log: a race on it
 	// can only leave a subID out (its log is still deleted once its target leaves a tab's list) or keep a dropped one
 	// (dropped again at the next list). Two tabs writing the same target's log at once (a reply in one, a note in the
 	// other) can lose one entry: a lost step then shows as Off recipe and the target is left to the member, the safe side.
 	const ACTIONS_STORAGE = "rr_crimes_actions_v1";
-	const readList = (k) => { try { const v = JSON.parse(storeGet(k)); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+	const readList = (k) => stored(k, (s) => { const v = parseJson(s); return Array.isArray(v) ? v : []; });
 	const ActionLog = {
 		key: (subID) => ACTIONS_STORAGE + ":" + subID,
 		get(subID) { return readList(this.key(subID)); },
@@ -675,14 +689,15 @@
 		},
 	};
 	// A commit this browser made whose reply has not come yet, one per target and shared by the tabs: until it comes the
-	// button presses nothing more on that target, and if it never comes the target is left to the member. Cleared by that
-	// target's reply for that action, or Torn's refusal; deleted with the target's log when it leaves Torn's list.
+	// button presses nothing more on that target, and if it never comes the target is left to the member for good (planNow
+	// swaps the note for the log's "lost" note). Cleared by that target's reply for that action, or Torn's refusal; deleted
+	// with the target's log when it leaves Torn's list.
 	// shortcut: a note whose target leaves Torn's list while no page is open stays in storage (a few bytes, never read again).
 	const PENDING_STORAGE = "rr_crimes_pending_v1";
 	const Pending = {
 		since: Date.now(), // this page's start: a note made before it (a reload mid-step) can never get its reply here
 		key: (subID) => PENDING_STORAGE + ":" + subID,
-		get(subID) { try { const v = JSON.parse(storeGet(this.key(subID))); return v && typeof v === "object" ? v : null; } catch (e) { return null; } },
+		get(subID) { return stored(this.key(subID), (s) => { const v = parseJson(s); return v && typeof v === "object" ? v : null; }); },
 		set(a) { storeSet(this.key(a.subID), JSON.stringify({ subID: a.subID, crimeID: a.crimeID, logLength: ActionLog.get(a.subID).length, at: Date.now() })); },
 		clear(subID, crimeID) { if (this.get(subID)?.crimeID === crimeID) storeDelete(this.key(subID)); },
 	};
@@ -763,6 +778,7 @@
 
 	// ---- arson ----
 	const STEP_VERB = { evidence: "Plant", place: "Place", ignite: "Ignite with", stoke: "Stoke with", dampen: "Dampen with" };
+	const NEVER = "Torn's answer never came — finish this target by hand";
 	// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
 	const won = (e) => e.result === "success" || e.result === "INQUIRED";
 	const text = (e) => (e && e.textContent || "").trim();
@@ -851,6 +867,9 @@
 				// Once off recipe, always (planNow's note): a later Place here would make Torn's data look whole again, with the
 				// count wrong.
 				if (entries.some((e) => e.result === "off")) return skip("Off recipe — finish by hand");
+				// Torn's answer to a press never came (planNow's note): what Torn did is unknown, for good. A later reply with the
+				// same action id (a Place by hand) is never taken for that answer.
+				if (entries.some((e) => e.result === "lost")) return skip(NEVER);
 				// Past Inquire with no Inquire seen in this browser. Torn offers Ignite only after a Place and draws a fire only after
 				// an Ignite: with neither, nothing was placed, so it is worked as if its Inquire was seen here (Breach and Plant first,
 				// the floor and the stock check as it is not started). With either, items were placed and how many is unknown.
@@ -954,24 +973,27 @@
 		return `${how}${checker}, ${l.seen} Torn replies seen`;
 	};
 
-	// Checks fn every 50 ms until it returns something truthy or ms pass. It only waits; it never presses.
+	// Checks fn now and then once per frame until it returns something truthy, or once more when ms pass (a hidden tab draws
+	// no frames). It only waits; it never presses.
 	function waitFor(fn, ms) {
-		const end = monoNow() + ms;
 		return new Promise((resolve) => {
-			const tick = () => {
-				const v = safe("wait", fn, null);
-				if (v || monoNow() >= end) resolve(v || null); else setTimeout(tick, 50);
-			};
+			let frame = 0;
+			const check = () => safe("wait", fn, null);
+			const done = (v) => { clearTimeout(timer); cancelAnimationFrame(frame); resolve(v || null); };
+			const timer = setTimeout(() => done(check()), ms);
+			const tick = () => { const v = check(); if (v) done(v); else frame = requestAnimationFrame(tick); };
 			tick();
 		});
 	}
 
-	// A planned action as it stands: its kind, its item and how many replies its target's log holds.
+	// A planned action as it stands: its kind, its item and how many entries its target's log holds (Torn's replies and
+	// planNow's notes alike).
 	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
 	// The plan for now, from Torn's data: empty until Torn's first list, and while Torn's latest list has no targets. A
 	// stuck target is in Left for you instead, until Torn's data plans something else for it. A target whose commit Torn
 	// has not answered waits for that answer, pressed no more; a minute after the press, or when the press was made before
-	// this page loaded, the answer counts as lost and the target is left to the member (until a late answer comes).
+	// this page loaded, the answer counts as lost and the target is left to the member for good (Dismiss and Collect still
+	// work on it).
 	function planNow() {
 		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], data });
 		if (!listSeen) return none("no-list");
@@ -993,8 +1015,12 @@
 			const list = lists.find((l) => l.some((x) => x.subID === subID));
 			if (!list) continue; // finished
 			list.splice(list.findIndex((x) => x.subID === subID), 1);
-			if (note.at >= Pending.since && Date.now() - note.at < LATE_WATCH_MS) p.waiting.push({ subID });
-			else p.left.push({ subID, why: "Torn's answer never came — finish this target by hand" });
+			if (note.at >= Pending.since && Date.now() - note.at < LATE_WATCH_MS) { p.waiting.push({ subID }); continue; }
+			p.left.push({ subID, why: NEVER });
+			// Noted in the log for good (Arson.plan reads it), so a later reply with the same action id (a Place by hand) is never
+			// taken for this answer. The pending note goes only once the log holds that, so the target is never offered meanwhile.
+			ActionLog.add(subID, "lost", { crimeID: null, itemID: null, at: Date.now(), result: "lost", damage: null });
+			if (ActionLog.get(subID).some((e) => e.id === "lost")) storeDelete(Pending.key(subID));
 		}
 		// Off recipe sticks (Arson.plan reads the note): written after the notes above, so a press still waiting for Torn's
 		// answer is never marked by its own reply's delay.
@@ -1008,17 +1034,32 @@
 	// clear of the others is matched by its own place (index x 51 px); a nearer one waits until they are all drawn.
 	const rowKey = (r) => { const s = q(r, sel("scenario")); return text(s?.previousElementSibling) + "|" + text(s); };
 	const rowTop = (r) => Number(/translateY\((-?[\d.]+)px\)/.exec(r.style.transform)?.[1]);
-	function rowOf(subID) {
-		const t = TornData.targets.get(subID);
-		if (!t) return null;
-		const key = t.building + "|" + t.scenario, ids = [...TornData.targets.keys()], index = ids.indexOf(subID);
-		const twins = ids.filter((id) => { const x = TornData.targets.get(id); return x.building + "|" + x.scenario === key; });
-		const rows = qa(document, ".arson-root .virtual-item").filter((r) => rowKey(r) === key).sort((x, y) => rowTop(x) - rowTop(y));
-		if (twins.length === 1) return rows.length === 1 ? rows[0] : null;
-		if (rows.length === twins.length) return rows[twins.indexOf(subID)];
-		if (twins.some((id) => id !== subID && Math.abs(ids.indexOf(id) - index) < TWIN_GAP)) return null;
-		return rows.find((r) => rowTop(r) === index * ROW_PX) || null;
+	// Every drawn row's target in one pass over the rows (subID → row), by the rules above; kept for the rest of a drawing pass.
+	const ROWS = Symbol("rows");
+	function drawnRows() {
+		if (memo?.has(ROWS)) return memo.get(ROWS);
+		const byKey = new Map(), out = new Map();
+		[...TornData.targets.values()].forEach((t, index) => {
+			const key = t.building + "|" + t.scenario;
+			if (!byKey.has(key)) byKey.set(key, { twins: [], rows: [] });
+			byKey.get(key).twins.push({ subID: t.subID, index });
+		});
+		for (const r of qa(document, ".arson-root .virtual-item")) byKey.get(rowKey(r))?.rows.push(r);
+		for (const { twins, rows } of byKey.values()) {
+			if (!rows.length) continue;
+			rows.sort((x, y) => rowTop(x) - rowTop(y));
+			if (twins.length === 1) { if (rows.length === 1) out.set(twins[0].subID, rows[0]); continue; }
+			if (rows.length === twins.length) { twins.forEach((t, i) => out.set(t.subID, rows[i])); continue; }
+			for (const t of twins) {
+				if (twins.some((x) => x !== t && Math.abs(x.index - t.index) < TWIN_GAP)) continue;
+				const row = rows.find((r) => rowTop(r) === t.index * ROW_PX);
+				if (row) out.set(t.subID, row);
+			}
+		}
+		memo?.set(ROWS, out);
+		return out;
 	}
+	function rowOf(subID) { return drawnRows().get(subID) || null; }
 	// Brings a target's row into the page and into view below the pinned bar. A row Torn has not drawn is scrolled to
 	// first, at its place down Torn's list. Scrolling is neither a click nor a game action.
 	async function bringRow(subID) {
@@ -1030,7 +1071,9 @@
 		}
 		const row = rowOf(subID);
 		row.style.scrollMarginTop = (Panel.box?.offsetHeight || 0) + 8 + "px";
-		row.scrollIntoView({ block: "center" });
+		// Scrolled only when not fully in view below the pinned bar: every scroll makes Torn draw its list again.
+		const r = row.getBoundingClientRect();
+		if (r.top < (Panel.box?.getBoundingClientRect().bottom || 0) + 8 || r.bottom > window.innerHeight) row.scrollIntoView({ block: "center" });
 		return rowOf(subID);
 	}
 	// A row's item slot, and whether Torn's item picker is open for it (Torn draws the picker itself outside the row).
@@ -1056,13 +1099,14 @@
 		return "late";
 	}
 	// Torn's replies: the answer to the press under way, or the late answer to one that timed out (counted at once,
-	// unless a press on that target is under way). Every list (an empty one too) and reply redraws the bar.
+	// unless a press on that target is under way). Every list (an empty one too) and reply redraws the bar; the answer to
+	// the press under way does when the press records it, right after.
 	TornData.on("list", () => { listSeen = true; Panel.refresh(); });
 	TornData.on("empty", () => { listSeen = true; Panel.refresh(); });
 	TornData.on("attempt", ({ subID, entry }) => {
 		const wait = Runner.wait, note = late.get(subID);
-		if (wait && wait.subID === subID && wait.crimeID === entry.crimeID) wait.done(entry);
-		else if (note && note.a.crimeID === entry.crimeID) {
+		if (wait && wait.subID === subID && wait.crimeID === entry.crimeID) return wait.done(entry);
+		if (note && note.a.crimeID === entry.crimeID) {
 			if (Runner.subID === subID) note.entry = entry;
 			else { late.delete(subID); Runner.record(note.a, "late", lateInfo(note, entry)); }
 		}
@@ -1095,8 +1139,8 @@
 		error: ["bad", () => "Something went wrong — see Copy log"],
 	};
 
-	// One press at a time across the member's tabs (Web Locks): a lock another tab holds is not waited for, the click
-	// ends as "other-tab". TornPDA has no Web Locks and goes on without.
+	// One game action at a time across the member's tabs (Web Locks): a lock another tab holds is not waited for, the
+	// press ends as "other-tab". TornPDA has no Web Locks and goes on without.
 	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "other-tab")) : fn();
 
 	const Runner = {
@@ -1109,35 +1153,36 @@
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
 			this.subID = a.subID;
-			Panel.say("Working…");
 			const info = { building: TornData.targets.get(a.subID)?.building || "" };
 			let result;
 			try {
-				result = await pressLock(() => {
+				const go = () => {
 					// Torn's late answer to this target's last press may have come meanwhile: counted, nothing clicked.
 					const took = takeLate(a.subID, info);
 					if (took) return took;
 					// The plan may have moved on since the bar was drawn (a reply, another tab, a press by hand): only the promised action goes ahead.
-					const p = planNow(), now = [...p.queue, ...p.parked].find((x) => x.subID === a.subID);
+					const p = inPass(planNow), now = [...p.queue, ...p.parked].find((x) => x.subID === a.subID);
 					if (!now || now.kind !== a.kind || now.itemID !== a.itemID) return "moved";
 					a = now;
 					return this.run(a, info, sig(a), shown);
-				});
+				};
+				// Only a press on Torn's button (a game action) waits for the member's other tabs: opening the picker and choosing
+				// the item check the page again before their click.
+				result = await (shown === "press" ? pressLock(go) : go());
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
 			this.opened = result === "opened" ? a.subID + ":" + sig(a) : null;
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
-			// Only these fields reach the log (and Copy log): never the key or the session token. A press refused while
-			// another is under way ("busy") clicked nothing and is not logged.
-			if (result !== "busy") {
-				const list = readLog(), { error, seen, picker, outcome, ended, ms } = info;
-				list.push({ at: new Date().toISOString(), subID: a.subID, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
-				storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
-			}
 			const [tone, said] = SAID[result];
+			// A press refused while another is under way ("busy") clicked nothing: only the result line changes, and it is not logged.
+			if (result === "busy") { Panel.line(said(a, info), tone); return result; }
 			Panel.say(said(a, info), result === "late" && !info.ok ? "warn" : tone);
+			// Only these fields reach the log (and Copy log): never the key or the session token. Written once the bar shows the result.
+			const list = readLog(), { error, seen, picker, outcome, ended, ms } = info;
+			list.push({ at: new Date().toISOString(), subID: a.subID, verb: a.verb, result, error, seen, picker, outcome, ended, ms });
+			storeSet(LOG_STORAGE, JSON.stringify(list.slice(-50)));
 			return result === "success" || result === "fail" ? "pressed" : result;
 		},
 		// Torn's reply to this press, the attempt (or dismiss) reply for its target and action ({ refused } when Torn refused
@@ -1311,12 +1356,12 @@
 		"Factory": [240, 4, 4, 1], "Foundry": [240, 2, 4, 1], "Hospital": [30, 3, 1, 5], "Palace": [480, 3, 5, 1],
 		"Shopping Mall": [30, 4, 1, 5], "Sports Arena": [30, 4, 1, 5], "TV Studio": [60, 3, 2, 5], "Waste Facility": [480, 5, 5, 1]
 	};
-	// The Ledger's building stats: [display setting, title, description, icon, place in BUILDINGS, top of its scale (0: a time)].
+	// The Ledger's building stats: [display setting, title, description, short label, place in BUILDINGS, top of its scale (0: a time)].
 	const BUILDING_STATS = [
-		["responseTime", "Response time", "How long firefighters take to arrive once dispatched.", "timer", 0, 0],
-		["flammability", "Flammability", "How fast the fire's intensity scales, and its max destruction speed.", "flame", 1, 5],
-		["rurality", "Rurality", "How isolated the location is — drives dispatch delay and response time.", "pin", 2, 5],
-		["urgency", "Urgency", "How fast the danger alert escalates through response tiers.", "siren", 3, 6],
+		["responseTime", "Response time", "How long firefighters take to arrive once dispatched.", "RES", 0, 0],
+		["flammability", "Flammability", "How fast the fire's intensity scales, and its max destruction speed.", "FLM", 1, 5],
+		["rurality", "Rurality", "How isolated the location is — drives dispatch delay and response time.", "RUR", 2, 5],
+		["urgency", "Urgency", "How fast the danger alert escalates through response tiers.", "URG", 3, 6],
 	];
 	// The Ledger's arson information, 0 to 10: accelerants' intensity, momentum, suspicion and ignition and stoking risk;
 	// igniters' suspicion. Dampeners have advice only, so the picker shows nothing for them.
@@ -1364,27 +1409,30 @@
 	const payout$ = (n) => `$${(n / 1e3).toFixed(0)}k`;
 	const time = (s) => s < 60 ? s + "s" : +(s / 60).toFixed(1) + "m";
 
-	// The Ledger's Visuals toggles with its defaults, in the gear's Display section: display only, kept in this browser.
-	// [heading, [setting, label, on at first, the setting it sits under]].
+	// The Ledger's Visuals toggles with its defaults, each group a section of the gear's sheet: display only, kept in this
+	// browser. [section title, what it is about, [setting, label, on at first, the setting it sits under]].
 	const DISPLAY_STORAGE = "rr_crimes_display_v1";
 	const DISPLAY = [
-		["Recipe pop-up", [["scenarioName", "Scenario name", true], ["optionalBadges", "\"optional\" badges", true], ["stack", "Each item on its own line", true],
-			["prices", "Item prices", true], ["icons", "Item pictures", false], ["colours", "Coloured fuel names", false]]],
-		["Rows", [["stripeLeft", "Stripe on the left", false], ["building", "Building stats", false], ["responseTime", "Response time", true, "building"],
-			["flammability", "Flammability", true, "building"], ["rurality", "Rurality", true, "building"], ["urgency", "Urgency", true, "building"]]],
-		["Item picker", [["materials", "Material stats", false], ["intensity", "Intensity", true, "materials"], ["momentum", "Momentum", true, "materials"],
-			["suspicion", "Suspicion", true, "materials"], ["ignitionRisk", "Ignition risk", true, "materials"], ["stokingRisk", "Stoking risk", true, "materials"]]],
+		["Row colours", "Each target's ring, stripe and $ pill show its profit per nerve in the Ledger's colours. Hover or tap the pill or stripe for its recipe.",
+			[["stripeLeft", "Stripe on the left", false]]],
+		["Recipe pop-up", "What the recipe pop-up shows.", [["scenarioName", "Scenario name", true], ["optionalBadges", "\"optional\" badges", true],
+			["stack", "Each item on its own line", true], ["prices", "Item prices", true], ["icons", "Item pictures", false], ["colours", "Coloured fuel names", false]]],
+		["Building stats", "The Ledger's figures for each building, on the row's picture (not on phones).", [["building", "Show building stats", false],
+			["responseTime", "Response time (RES)", true, "building"], ["flammability", "Flammability (FLM)", true, "building"], ["rurality", "Rurality (RUR)", true, "building"],
+			["urgency", "Urgency (URG)", true, "building"]]],
+		["Material stats", "The Ledger's 0–10 ratings beside each item in Torn's item picker.", [["materials", "Show material stats", false],
+			["intensity", "Intensity (INT)", true, "materials"], ["momentum", "Momentum (MOM)", true, "materials"], ["suspicion", "Suspicion (SUS)", true, "materials"],
+			["ignitionRisk", "Ignition risk (IGN)", true, "materials"], ["stokingRisk", "Stoking risk (STK)", true, "materials"]]],
 	];
 	function display() {
-		let saved = null;
-		try { saved = JSON.parse(storeGet(DISPLAY_STORAGE)); } catch (e) {}
-		return Object.fromEntries(DISPLAY.flatMap(([, rows]) => rows).map(([k, , on]) => [k, typeof saved?.[k] === "boolean" ? saved[k] : on]));
+		const saved = stored(DISPLAY_STORAGE, parseJson);
+		return Object.fromEntries(DISPLAY.flatMap(([, , rows]) => rows).map(([k, , on]) => [k, typeof saved?.[k] === "boolean" ? saved[k] : on]));
 	}
 
 	// A building's stats the member shows: [stat, value].
 	const buildingStats = (name, d) => !d.building || !BUILDINGS[name] ? [] :
 		BUILDING_STATS.filter((s) => d[s[0]] && BUILDINGS[name][s[4]] > 0).map((s) => [s, BUILDINGS[name][s[4]]]);
-	const chip = ([[, , , name, , top], v]) => `<span class="rrc-bchip">${icon(name, 12)}${top ? v : time(v)}</span>`;
+	const chip = ([[, , , label, , top], v]) => `<span class="rrc-bchip"><b>${label}</b> ${top ? v : time(v)}</span>`;
 	// One material stat as the Ledger draws it: its label, ten segments filled to its value, and the value.
 	const meter = ([, label, title, good, about], v) => {
 		const n = Math.round(Math.min(10, Math.max(0, v)));
@@ -1394,7 +1442,7 @@
 	// One recipe item as the Ledger lists it: picture, quantity and name (coloured for a fuel), cost, "optional".
 	const recipeItem = (i, d) => {
 		const m = Materials.byId.get(i.resourceId), cost = m && !m.isTool ? i.qty * m.price : 0, colour = d.colours && MATERIAL_COLOR[i.resourceId];
-		return `<span>${d.icons && m ? `<img class="rrc-tip__img" src="/images/items/${m.tornId}/medium.png" alt="">` : ""}` +
+		return `<span>${d.icons && m ? `<img class="rrc-tip__img" src="/images/items/${m.tornId}/medium.png" srcset="/images/items/${m.tornId}/medium.png 1x, /images/items/${m.tornId}/medium@2x.png 2x" alt="">` : ""}` +
 			`<span${i.optional ? ' class="rrc-tip__opt"' : ""}${colour ? ` style="color: ${colour}"` : ""}>${i.qty}× ${esc(m?.name ?? i.resourceId)}</span>` +
 			`${d.prices && cost > 0 ? `<span class="rrc-tip__cost"> (${cost$(cost)})</span>` : ""}${i.optional && d.optionalBadges ? '<span class="rrc-tip__badge">optional</span>' : ""}</span>`;
 	};
@@ -1422,13 +1470,14 @@
 	}
 	// RR's element of class cls directly in a Torn element, with these data attributes and this content. Written only when they
 	// change, so a pass that changes nothing writes nothing; no data takes it away.
-	function own(parent, cls, data, html = "") {
-		const old = parent && q(parent, `:scope > .${cls}`), sig = data && JSON.stringify(data) + html;
+	function own(parent, cls, data, html = "", style = "") {
+		const old = parent && q(parent, `:scope > .${cls}`), sig = data && JSON.stringify(data) + html + style;
 		if (!parent || !data) return void old?.remove();
 		if (old?.dataset.sig === sig) return;
 		let e = old;
 		if (!e) { e = parent.appendChild(el("span", "rrc " + cls)); e.setAttribute("aria-hidden", "true"); }
 		Object.assign(e.dataset, data, { sig });
+		e.style.cssText = style;
 		e.innerHTML = html;
 	}
 
@@ -1446,19 +1495,27 @@
 		// picker; none until the plan is in. A row whose target is not certain (rowOf: an alike twin) gets none rather than another's.
 		decorate(plan) {
 			const d = display(), ok = plan?.data === "ok", rows = new Map();
-			if (ok) for (const t of TornData.targets.values()) { const row = rowOf(t.subID); if (row) rows.set(row, t); }
+			if (ok) for (const [subID, row] of drawnRows()) rows.set(row, TornData.targets.get(subID));
+			const cards = [];
 			for (const row of qa(document, ".arson-root .virtual-item")) {
 				const card = q(row, ".crime-option-sections"), t = rows.get(row), look = t && this.look(t, plan);
 				if (!card) continue;
-				// The Ledger's building stats sit on the row's picture on the desktop layout; the phone's rows have no room.
-				const picture = q(card, ".crime-image"), stats = look && !q(card, sel("buildingAndResponderIcons")) ? buildingStats(t.building, d) : [];
+				// The Ledger's building stats sit over the row's picture on the desktop layout; the phone's rows have no room. They
+				// are the card's, not the picture's (Torn fades its picture and all in it), on the picture's own box, read for
+				// every row before anything is written (one layout, not one per row).
+				const picture = q(card, ".crime-image"), stats = look && picture && !q(card, sel("buildingAndResponderIcons")) ? buildingStats(t.building, d) : [];
+				const box = stats.length ? [picture.offsetLeft, picture.offsetTop, picture.offsetWidth, picture.offsetHeight] : null;
+				cards.push({ card, t, look, picture, stats: box?.[2] > 0 ? stats : [], box });
+			}
+			for (const { card, t, look, picture, stats, box } of cards) {
 				own(card, "rrc-border", look && { sub: t.subID, band: look.band });
 				// The band's tint behind the building and scenario names: a data attribute on Torn's name block (a colour, no layout).
 				const name = q(card, sel("titleAndScenario")), band = look?.band;
 				if (name && name.dataset.rrcBand !== band) { if (band) name.dataset.rrcBand = band; else delete name.dataset.rrcBand; }
 				own(card, "rrc-stripe", look && { sub: t.subID, band: look.band, side: d.stripeLeft ? "left" : "right" });
 				own(q(card, sel("fireMeter")) || picture, "rrc-pill", look && { sub: t.subID, band: look.band }, look && PILL[look.band]);
-				own(picture, "rrc-bstats", stats.length > 0 && { sub: t.subID }, stats.map(chip).join(""));
+				own(card, "rrc-bstats", stats.length > 0 && { sub: t.subID }, stats.map(chip).join(""), stats.length ? `left: ${box[0]}px; top: ${box[1]}px; width: ${box[2]}px; ` +
+					`height: ${box[3]}px; grid-template-columns: repeat(${box[2] >= 90 ? 2 : 1}, max-content);` : "");
 			}
 			this.pickers(ok && d.materials ? MATERIAL_STATS.filter(([k]) => d[k]) : []);
 			if (this.at && !this.at.isConnected) this.hide();
@@ -1509,12 +1566,12 @@
 			this.tip.hidden = false;
 			this.place();
 		},
-		// Above its pill or stripe (below when there is no room), kept on screen.
+		// Above its pill or stripe (below when there is no room), kept on screen, on whole pixels (text between pixels blurs).
 		place() {
 			if (!this.at?.isConnected) return this.hide();
 			const r = this.at.getBoundingClientRect(), w = this.tip.offsetWidth, h = this.tip.offsetHeight;
-			this.tip.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + "px";
-			this.tip.style.top = (r.top - h - 6 >= 8 ? r.top - h - 6 : Math.max(8, Math.min(innerHeight - h - 8, r.bottom + 6))) + "px";
+			this.tip.style.left = Math.round(Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2))) + "px";
+			this.tip.style.top = Math.round(r.top - h - 6 >= 8 ? r.top - h - 6 : Math.max(8, Math.min(innerHeight - h - 8, r.bottom + 6))) + "px";
 		},
 		hide() {
 			if (this.tip) this.tip.hidden = true;
@@ -1537,38 +1594,46 @@
 		${Object.entries(BAND_COLOR).map(([band, c]) => `.arson-root [data-rrc-band="${band}"] { border-radius: 3px; background: linear-gradient(90deg, ${tint(c, 0.22)}, ${tint(c, 0)}); }`).join("\n\t\t")}
 		.rrc.rrc-stripe { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: 5px; background: var(--rrc-band); cursor: help; }
 		.rrc.rrc-stripe[data-side="left"] { right: auto; left: 0; }
-		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; padding: 2px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 10px; font-weight: 700; line-height: 1; letter-spacing: .04em; white-space: nowrap; cursor: help; user-select: none; }
-		.rrc.rrc-bstats { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 10; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 2px; padding: 2px; pointer-events: none; }
-		.rrc .rrc-bchip { display: inline-flex; align-items: center; gap: 2px; padding: 1px 3px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); font-size: 10px; line-height: 1; white-space: nowrap; }
-		.rrc.rrc-matstats { display: flex; flex-direction: column; gap: 1px; align-self: stretch; padding: 0 10px; }
-		.rrc .rrc-matstat { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 4px; font: 700 9px/1 monospace; letter-spacing: .05em; color: var(--rrc-muted); }
+		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; min-width: 16px; padding: 2px 3px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 11px; font-weight: 700; line-height: 1; letter-spacing: 0; text-align: center; white-space: nowrap; cursor: help; user-select: none; }
+		/* Building stats: on the card over Torn's picture (its box is set from the picture's; outside it, as Torn fades the
+		   picture and all in it), under the ring. */
+		.rrc.rrc-bstats { position: absolute; z-index: 3; display: grid; align-content: center; gap: 2px; padding: 4px 5px; overflow: hidden; pointer-events: none; }
+		.rrc .rrc-bchip { padding: 1px 3px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); font-size: 11px; font-weight: 700; line-height: 1.15; white-space: nowrap; }
+		.rrc .rrc-bchip b { font-weight: 600; color: var(--rrc-muted); }
+		/* Material stats: one grid for the strip, so every label, meter and number lines up; whole-pixel 5 x 6 segments. */
+		.rrc.rrc-matstats { display: grid; grid-template-columns: auto auto auto; justify-content: center; align-items: center; gap: 1px 4px; align-self: stretch; padding: 0 6px; font: 600 11px/1.2 var(--rrc-font); color: var(--rrc-muted); }
+		.rrc .rrc-matstat { display: contents; }
+		.rrc .rrc-matstat b { font-weight: 600; }
 		.rrc .rrc-matstat[data-good="1"] { --rrc-band: ${BAND_COLOR.good}; }
 		.rrc .rrc-matstat[data-good="0"] { --rrc-band: ${BAND_COLOR.negative}; }
 		.rrc .rrc-seg { display: flex; gap: 1px; }
-		.rrc .rrc-seg i { width: 3px; height: 3px; border-radius: 1px; background: var(--rrc-line); }
+		.rrc .rrc-seg i { width: 5px; height: 6px; background: var(--rrc-line); }
 		.rrc .rrc-seg i.on { background: var(--rrc-band); }
-		.rrc .rrc-matstat em { display: none; font-style: normal; color: var(--rrc-band); }
-		@media (max-width: 780px) { .rrc .rrc-seg { display: none; } .rrc .rrc-matstat em { display: block; } }
-		.rrc.rrc-tip { position: fixed; z-index: 999998; width: max-content; max-width: min(300px, calc(100vw - 16px)); padding: 8px 10px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface); box-shadow: var(--rrc-shadow); }
+		.rrc .rrc-matstat em { font-style: normal; font-weight: 700; color: var(--rrc-band); text-align: right; }
+		@media (max-width: 780px) { .rrc.rrc-matstats { grid-template-columns: auto auto; } .rrc .rrc-seg { display: none; } }
+		/* The pop-up's shadow is drawn by a layer behind it: a shadow on the pop-up itself turns its text's ClearType off. */
+		.rrc.rrc-tip { position: fixed; z-index: 999998; width: max-content; max-width: min(300px, calc(100vw - 16px)); padding: 8px 10px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface); box-shadow: none; }
+		.rrc.rrc-tip::before { content: ""; position: absolute; top: -1px; right: -1px; bottom: -1px; left: -1px; z-index: -1; border-radius: inherit; box-shadow: var(--rrc-shadow); pointer-events: none; }
 		.rrc .rrc-tip__why { display: flex; gap: 4px; margin-bottom: 6px; font-weight: 700; color: var(--rrc-close); }
 		.rrc .rrc-tip__why .rrc-icon { flex: none; margin-top: 2px; }
 		.rrc .rrc-tip__name { margin-bottom: 2px; color: var(--rrc-muted); }
 		.rrc .rrc-tip__head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 14px; }
 		.rrc .rrc-tip__head b { color: var(--rrc-band, var(--rrc-text)); }
 		.rrc .rrc-tip__stats { display: flex; gap: 10px; margin-bottom: 4px; padding-bottom: 6px; border-bottom: 1px solid var(--rrc-line); }
-		.rrc .rrc-tip__stats dt { font-size: 10px; letter-spacing: .03em; text-transform: uppercase; color: var(--rrc-muted); }
+		.rrc .rrc-tip__stats dt { font-size: 11px; letter-spacing: 0; text-transform: uppercase; color: var(--rrc-muted); }
 		.rrc .rrc-tip__steps > div { display: flex; gap: 6px; margin: 2px 0; }
 		.rrc .rrc-tip__steps dt { min-width: 56px; color: var(--rrc-muted); }
-		.rrc .rrc-tip__badge { margin-left: 4px; padding: 0 2px; border-radius: 2px; background: var(--rrc-text); color: var(--rrc-surface); font-size: 9px; }
+		.rrc .rrc-tip__badge { margin-left: 4px; padding: 0 3px; border-radius: 2px; background: var(--rrc-text); color: var(--rrc-surface); font-size: 11px; }
 		.rrc .rrc-tip__opt { text-decoration: underline wavy var(--rrc-muted); text-underline-offset: 1px; text-decoration-thickness: 1px; }
-		.rrc .rrc-tip__cost { font-size: 10px; color: var(--rrc-muted); }
-		.rrc .rrc-tip__img { display: inline-block; width: 12px; height: 12px; margin-right: 3px; border-radius: 2px; vertical-align: -2px; object-fit: cover; }
+		.rrc .rrc-tip__cost { font-size: 11px; color: var(--rrc-muted); }
+		/* Torn's 60 x 30 item picture at half size, whole (its 120 x 60 one on a sharper screen). */
+		.rrc .rrc-tip__img { display: inline-block; width: 30px; height: 15px; margin-right: 4px; vertical-align: -3px; object-fit: contain; }
 		.rrc .rrc-tip__notes { margin-top: 5px; font-style: italic; color: var(--rrc-muted); }
 		.rrc .rrc-tip__building { display: grid; gap: 4px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--rrc-line); }
 		.rrc .rrc-tip__building > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
 		.rrc .rrc-tip__building dd { font-weight: 700; }
-		.rrc .rrc-tip__building .rrc-tip__about { grid-column: 1 / -1; font-size: 10px; font-weight: 400; color: var(--rrc-muted); }
-		.rrc .rrc-tip__src { margin-top: 6px; font-size: 10px; color: var(--rrc-muted); }
+		.rrc .rrc-tip__building .rrc-tip__about { grid-column: 1 / -1; font-size: 11px; font-weight: 400; color: var(--rrc-muted); }
+		.rrc .rrc-tip__src { margin-top: 6px; font-size: 11px; color: var(--rrc-muted); }
 	`;
 
 	// ---- panel ----
@@ -1627,12 +1692,12 @@
 		.rrc .rrc-brand { grid-area: brand; display: flex; align-items: center; gap: 8px; min-width: 0; }
 		.rrc .rrc-brand .rrc-skull { flex: none; width: 30px; height: 30px; }
 		.rrc .rrc-title { display: flex; flex-direction: column; line-height: 1.15; white-space: nowrap; }
-		.rrc .rrc-eyebrow { font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--rrc-accent-fg); }
+		.rrc .rrc-eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--rrc-accent-fg); }
 		.rrc .rrc-name { font-size: 15px; font-weight: 800; color: var(--rrc-text); }
 
 		.rrc .rrc-readouts { grid-area: readouts; align-self: stretch; display: flex; min-width: 0; margin: 0; padding: 0; border-right: 1px solid var(--rrc-line); }
 		.rrc .rrc-cell { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 0 12px; border-left: 1px solid var(--rrc-line); }
-		.rrc .rrc-label { margin: 0; font-size: 10.5px; font-weight: 400; line-height: 1.3; color: var(--rrc-muted); white-space: nowrap; }
+		.rrc .rrc-label { margin: 0; font-size: 11px; font-weight: 400; line-height: 1.3; color: var(--rrc-muted); white-space: nowrap; }
 		.rrc .rrc-value { display: flex; align-items: baseline; gap: 4px; margin: 0; font-size: 14px; font-weight: 700; line-height: 1.25; color: var(--rrc-text); font-variant-numeric: tabular-nums; white-space: nowrap; }
 		.rrc .rrc-value b { font-weight: inherit; }
 		.rrc .rrc-sub { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: var(--rrc-muted); }
@@ -1665,7 +1730,7 @@
 		.rrc .rrc-trigger[aria-expanded="true"] { border-color: var(--rrc-accent); }
 		.rrc .rrc-trigger__lead { display: flex; flex: none; margin-right: 4px; color: var(--rrc-muted); }
 		.rrc .rrc-trigger__text { display: flex; flex-direction: column; min-width: 0; }
-		.rrc .rrc-trigger__over { font-size: 10.5px; color: var(--rrc-muted); white-space: nowrap; }
+		.rrc .rrc-trigger__over { font-size: 11px; color: var(--rrc-muted); white-space: nowrap; }
 		.rrc .rrc-trigger__value { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 700; }
 		.rrc .rrc-trigger__chev { flex: none; color: var(--rrc-muted); transition: transform .15s ease; }
 		.rrc .rrc-trigger[aria-expanded="true"] .rrc-trigger__chev { transform: rotate(180deg); }
@@ -1681,7 +1746,7 @@
 		.rrc .rrc-pop__icon { color: var(--rrc-muted); }
 		.rrc .rrc-pop__text { display: flex; flex-direction: column; min-width: 0; }
 		.rrc .rrc-pop__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 700; line-height: 1.25; }
-		.rrc .rrc-pop__sub { font-size: 10.5px; line-height: 1.25; color: var(--rrc-muted); white-space: nowrap; }
+		.rrc .rrc-pop__sub { font-size: 11px; line-height: 1.25; color: var(--rrc-muted); white-space: nowrap; }
 		.rrc .rrc-pop__check { color: var(--rrc-primary-fg); visibility: hidden; }
 		.rrc .rrc-pop__row input:checked ~ .rrc-pop__check { visibility: visible; }
 		.rrc .rrc-pop__row[data-empty="1"] .rrc-pop__name { font-weight: 600; color: var(--rrc-muted); }
@@ -1711,7 +1776,7 @@
 		.rrc .rrc-lim { white-space: nowrap; }
 		.rrc .rrc-limits b { font-weight: 700; color: var(--rrc-text); }
 		.rrc .rrc-limits b[data-ok="0"] { color: var(--rrc-below); }
-		.rrc .rrc-age { font-size: 10.5px; white-space: nowrap; }
+		.rrc .rrc-age { font-size: 11px; white-space: nowrap; }
 		.rrc .rrc-age[data-stale="1"] { color: var(--rrc-close); }
 		.rrc .rrc-left { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--rrc-primary-fg); white-space: nowrap; }
 		.rrc .rrc-limits .rrc-left b { font-weight: 800; color: inherit; }
@@ -1794,7 +1859,7 @@
 
 		/* Weapon tags sit on Torn's tiles as pseudo-elements, so nothing is added inside React's markup. */
 		[data-txm-warn], [data-txm-disarm] { position: relative; }
-		[data-txm-warn]::after, [data-txm-disarm]::before { position: absolute; right: 5px; bottom: 26px; z-index: 6; pointer-events: none; display: block; margin: 0; padding: 2px 6px; border: 1px solid currentColor; border-radius: 3px; background: var(--rrc-surface); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); font-family: var(--rrc-font); font-size: 10.5px; font-style: normal; font-weight: 700; line-height: 14px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
+		[data-txm-warn]::after, [data-txm-disarm]::before { position: absolute; right: 5px; bottom: 26px; z-index: 6; pointer-events: none; display: block; margin: 0; padding: 2px 6px; border: 1px solid currentColor; border-radius: 3px; background: var(--rrc-surface); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); font-family: var(--rrc-font); font-size: 11px; font-style: normal; font-weight: 700; line-height: 14px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
 		[data-txm-warn]::after { content: "\\25C6\\2002" attr(data-txm-label); color: var(--rrc-muted); }
 		[data-txm-warn="avoid"]::after { color: var(--rrc-below); }
 		[data-txm-warn="caution"]::after { color: var(--rrc-close); }
@@ -1810,7 +1875,7 @@
 		.rrc .rrc-panel__crest { display: flex; align-items: center; gap: 8px; min-width: 0; }
 		.rrc .rrc-panel__crest .rrc-skull { flex: none; width: 32px; height: 32px; }
 		.rrc .rrc-panel__titles { display: flex; flex-direction: column; min-width: 0; line-height: 1.15; }
-		.rrc .rrc-panel__eyebrow { font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--rrc-accent-fg); }
+		.rrc .rrc-panel__eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--rrc-accent-fg); }
 		.rrc .rrc-panel__title { font-size: 15px; font-weight: 800; line-height: 1.2; color: var(--rrc-text); }
 		.rrc .rrc-panel__body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 16px 16px; }
 		.rrc .rrc-panel__section { display: grid; gap: 12px; padding: 16px 0; border-top: 1px solid var(--rrc-line); }
@@ -1840,7 +1905,7 @@
 		.rrc .rrc-switch[aria-checked="true"] { background: var(--rrc-primary); }
 		.rrc .rrc-switch[aria-checked="true"] > span { transform: translateX(14px); background: #ffffff; }
 		.rrc .rrc-panel__version { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; font-weight: 600; color: var(--rrc-muted); }
-		.rrc .rrc-chip { flex: none; padding: 0 4px; border: 1px solid color-mix(in srgb, var(--rrc-accent) 55%, transparent); border-radius: 3px; color: var(--rrc-accent-fg); font-size: 10.5px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+		.rrc .rrc-chip { flex: none; padding: 0 4px; border: 1px solid color-mix(in srgb, var(--rrc-accent) 55%, transparent); border-radius: 3px; color: var(--rrc-accent-fg); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 		.rrc .rrc-keyuse { display: block; padding: 8px 0; }
 		.rrc .rrc-keyuse__summary { display: flex; align-items: center; gap: 8px; min-height: 40px; border-radius: 4px; list-style: none; cursor: pointer; font-size: 13px; font-weight: 700; color: var(--rrc-text); }
 		.rrc .rrc-keyuse__summary::-webkit-details-marker { display: none; }
@@ -1863,10 +1928,24 @@
 		.rrc .rrc-pick .rrc-trigger__text { flex: 1 1 auto; }
 		.rrc .rrc-order .rrc-trigger__value { max-width: none; }
 		.rrc .rrc-order .rrc-pop__row { grid-template-columns: minmax(0, 1fr) 14px; }
-		.rrc .rrc-display__head { margin: 12px 0 0; font-size: 11px; font-weight: 700; color: var(--rrc-muted); }
-		.rrc .rrc-display__head:first-child { margin-top: 0; }
-		.rrc .rrc-setting--sub { padding-left: 16px; }
+		/* The sheet's sections, as OC Autopilot's: a title and a line on what it does, then its settings in one framed list. */
+		.rrc .rrc-panel__section { padding: 18px 0; }
+		.rrc .rrc-panel__intro { display: grid; gap: 4px; }
+		.rrc .rrc-panel__about { font-size: 12px; line-height: 1.4; color: var(--rrc-muted); }
+		.rrc .rrc-panel .rrc-last:empty { display: none; }
+		.rrc .rrc-list { display: grid; padding: 0 12px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface-2); }
+		.rrc .rrc-list > .rrc-setting:nth-child(n) { padding: 10px 0; border-top: 1px solid var(--rrc-line); }
+		.rrc .rrc-list > .rrc-setting:first-child { border-top: 0; }
+		.rrc .rrc-list > .rrc-setting--sub:nth-child(n) { padding-left: 16px; }
 		.rrc .rrc-setting--sub .rrc-setting__name { font-weight: 400; }
+		.rrc .rrc-choices { display: grid; padding: 4px; border: 1px solid var(--rrc-line); border-radius: 6px; background: var(--rrc-surface-2); }
+		.rrc .rrc-choice { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 16px; align-items: center; gap: 8px; min-height: 40px; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+		.rrc .rrc-choice:hover { background: var(--rrc-surface); }
+		.rrc .rrc-choice input { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
+		.rrc .rrc-choice:focus-within { outline: 2px solid var(--rrc-accent); outline-offset: -2px; }
+		.rrc .rrc-choice__name { font-size: 12.5px; font-weight: 700; }
+		.rrc .rrc-choice__check { color: var(--rrc-primary-fg); visibility: hidden; }
+		.rrc .rrc-choice input:checked ~ .rrc-choice__check { visibility: visible; }
 		.rrc .rrc-go { flex: 0 1 auto; justify-content: flex-start; gap: 10px; height: 44px; min-width: 260px; padding: 0 16px; font-size: 15px; font-weight: 800; }
 		.rrc .rrc-go > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
 		.rrc .rrc-go__verb { flex: 0 1 auto; }
@@ -1897,9 +1976,17 @@
 	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
 
 	const Panel = {
-		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false,
-		refresh() { if (booted) safe("panel", () => this.draw()); },
-		draw() {
+		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, frame: 0,
+		// Torn's changes and replies redraw the bar once per frame, however many come in it (a hidden tab draws when shown).
+		refresh() { if (booted && !this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; safe("panel", () => this.draw()); }); },
+		// At once: the member's own actions and each press's result, so the bar already shows the next step.
+		drawNow() {
+			if (!booted) return;
+			cancelAnimationFrame(this.frame);
+			this.frame = 0;
+			safe("panel", () => this.draw());
+		},
+		draw() { inPass(() => {
 			let crime = null, root = null;
 			for (const c of CRIMES) if ((root = c.detect())) { crime = c; break; }
 			if (crime) wantData();
@@ -1918,7 +2005,16 @@
 					// Keyboard users keep their place: on the button they press over and over, or in the Order menu.
 					const f = box.contains(document.activeElement) ? document.activeElement : null;
 					const keep = f && (f.matches(".rrc-order input") ? `.rrc-order input[value="${f.value}"]` : [".rrc-go", ".rrc-order__trigger"].find((s) => f.matches(s)));
+					const go = q(box, ".rrc-go");
 					box.innerHTML = this.html = html;
+					// The main button stays the same element across redraws: the new one's text and step move onto it.
+					const fresh = q(box, ".rrc-go");
+					if (go && fresh) {
+						if (go.innerHTML !== fresh.innerHTML) go.innerHTML = fresh.innerHTML;
+						go.disabled = fresh.disabled;
+						if (fresh.dataset.step) go.dataset.step = fresh.dataset.step; else delete go.dataset.step;
+						fresh.replaceWith(go);
+					}
 					if (keep) q(box, keep)?.focus();
 				}
 				box.toggleAttribute("data-pop-open", this.orderOpen); // the open menu over Torn's list
@@ -1926,16 +2022,26 @@
 			// On the card, while Torn draws its row: the row's own children would paint over its outline.
 			const row = a && rowOf(a.subID);
 			this.setAim(row ? q(row, ".crime-option-sections") : null);
+			this.line();
 			this.drawSheet();
 			safe("ledger", () => Ledger.decorate(this.plan));
-		},
+		}); },
 		setAim(card) {
 			if (card === this.aim && (!card || card.classList.contains("rrc-aim"))) return;
 			this.aim?.classList.remove("rrc-aim");
 			card?.classList.add("rrc-aim");
 			this.aim = card;
 		},
-		say(text, tone = "") { Object.assign(this, { last: text, tone }); this.refresh(); },
+		say(text, tone = "") { Object.assign(this, { last: text, tone }); this.drawNow(); },
+		// The result line in the bar and an open sheet, written directly (a busy press changes nothing else).
+		line(text = this.last, tone = this.tone) {
+			Object.assign(this, { last: text, tone });
+			for (const last of [this.box, this.sheet].map((p) => p?.isConnected && q(p, ".rrc-last")).filter(Boolean)) {
+				const cls = "rrc-last" + (tone ? " rrc-" + tone : "");
+				if (last.textContent !== text) last.textContent = text;
+				if (last.className !== cls) last.className = cls;
+			}
+		},
 		mount(root) {
 			let style = document.getElementById("rrc-style");
 			if (!style) {
@@ -1952,8 +2058,18 @@
 				const box = el("div", "rrc-host rrc");
 				box.id = "rrc-bar";
 				box.addEventListener("click", (e) => this.onClick(e));
-				// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses the key field).
 				box.addEventListener("mousedown", (e) => {
+					// A press on the main button or a parked step's acts as the left button goes down (a real mouse, or a tap): no
+					// hold time is added, and nothing the bar redraws before the button comes up can lose it. Its mouse-up stays
+					// the bar's, so Torn's click-outside rule cannot close a picker the press has just opened (a scroll can put the
+					// page under the pointer). A click with no mouse (a key) presses in onClick.
+					const b = e.target.closest?.(".rrc-go, .rrc-park");
+					if (b && e.isTrusted && e.button === 0 && !b.disabled) {
+						e.preventDefault();
+						window.addEventListener("mouseup", (u) => u.stopPropagation(), { capture: true, once: true });
+						return safe("press", () => this.press(b));
+					}
+					// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses the key field).
 					if (!e.target.closest?.(".rrc-gear")) return;
 					e.preventDefault();
 					Runner.opened = null; // as onClick does for every button but the presses
@@ -1966,12 +2082,6 @@
 					const all = qa(box, ".rrc-order input"), step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
 					if (step) { e.preventDefault(); all[(all.indexOf(e.target) + step + all.length) % all.length].focus(); }
 					else if (e.key === "Enter") { e.preventDefault(); this.pickOrder(e.target.value); }
-				});
-				// Torn closes its item picker on any mouseup outside it (its click-outside rule), so a press that will choose from
-				// the picker keeps its mouseup in the bar; every other press lets Torn close a picker as usual.
-				box.addEventListener("mouseup", (e) => {
-					const a = this.actionOf(e.target.closest?.("button"));
-					if (a && stepOf(a) === "choose") e.stopPropagation();
 				});
 				Object.assign(this, { box, html: "" });
 			}
@@ -2061,24 +2171,28 @@
 				`<div class="rrc-band"><div class="rrc-row"><ul class="rrc-advice-list"${items.length ? "" : " hidden"}>${items.join("")}</ul></div>${left}` +
 				`<p class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</p></div></section>`;
 		},
-		// The gear's sheet (Attack Advisor's settings panel): the key and Save, the sign-in status, Copy log and the version.
-		// Opening it again only puts the cursor back in the key field.
+		// The gear's sheet (OC Autopilot's settings panel): one titled section per subject, each with a line on what it does,
+		// then the version. Opening it again only puts the cursor back in the key field.
 		openSettings() {
 			if (this.sheet?.isConnected) return q(this.sheet, ".rrc-key__input").focus();
+			const section = (id, title, about, html) => `<section class="rrc-panel__section" aria-labelledby="rrc-set-${id}"><div class="rrc-panel__intro">` +
+				`<h3 class="rrc-panel__heading" id="rrc-set-${id}">${title}</h3><p class="rrc-panel__about">${esc(about)}</p></div>${html}</section>`;
 			const sheet = el("div", "rrc rrc-overlay", `<section class="rrc-panel" role="dialog" aria-modal="true" aria-labelledby="rrc-settings-title">` +
 				`<header class="rrc-panel__head"><div class="rrc-panel__crest">${skull(32)}<span class="rrc-panel__titles"><span class="rrc-panel__eyebrow">Ruthless Reborn</span>` +
 				`<h2 class="rrc-panel__title" id="rrc-settings-title">RR Crimes settings</h2></span></div><button type="button" class="rrc-btn rrc-btn--icon rrc-close" aria-label="Close settings">${icon("close", 16)}</button></header>` +
-				`<div class="rrc-panel__body"><section class="rrc-panel__section"><h3 class="rrc-panel__heading">Access</h3><div class="rrc-key">` +
-				`<p class="rrc-key__status" id="rrc-key-status" role="status"></p><label class="rrc-key__label" for="rrc-key">Torn API key</label>` +
-				`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
-				`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div></section>` +
-				// The Ledger's display toggles; a setting under another shows while that one is on.
-				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">Display</h3><div>${DISPLAY.map(([head, rows]) => `<p class="rrc-display__head">${head}</p>` +
-					rows.map(([k, label, , under]) => `<div class="rrc-setting${under ? " rrc-setting--sub" : ""}"${under ? ` data-under="${under}"` : ""}><span class="rrc-setting__name" id="rrc-d-${k}">${esc(label)}</span>` +
-						`<button type="button" class="rrc-switch" role="switch" aria-checked="false" aria-labelledby="rrc-d-${k}" data-display="${k}"><span></span></button></div>`).join("")).join("")}</div></section>` +
-				`<section class="rrc-panel__section"><h3 class="rrc-panel__heading">This page</h3><div class="rrc-key__actions">` +
-				`<button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button></div>` +
-				`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea></section>` +
+				`<div class="rrc-panel__body">${section("account", "Account", "Sign in with your Torn API key: Ruthless Reborn members only. Copy log copies what the button did, for a bug report.",
+					`<div class="rrc-key"><p class="rrc-key__status" id="rrc-key-status" role="status"></p><label class="rrc-key__label" for="rrc-key">Torn API key</label>` +
+					`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
+					`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div>` +
+					`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button></div>` +
+					`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea>`)}` +
+				section("button", "Button", "Which target the main button works first. The Order menu on the bar is the same setting.",
+					`<div class="rrc-choices" role="radiogroup" aria-labelledby="rrc-set-button">${ORDERS.map(([v, label]) => `<label class="rrc-choice">` +
+						`<input type="radio" name="rrc-order-set" value="${v}"><span class="rrc-choice__name">${label}</span>${icon("check", 16, "rrc-choice__check")}</label>`).join("")}</div>`) +
+				// The Ledger's display toggles, a section per group; a setting under another shows while that one is on.
+				DISPLAY.map(([title, about, rows], i) => section("d" + i, title, about, `<div class="rrc-list">${rows.map(([k, label, , under]) =>
+					`<div class="rrc-setting${under ? " rrc-setting--sub" : ""}"${under ? ` data-under="${under}"` : ""}><span class="rrc-setting__name" id="rrc-d-${k}">${esc(label)}</span>` +
+					`<button type="button" class="rrc-switch" role="switch" aria-checked="false" aria-labelledby="rrc-d-${k}" data-display="${k}"><span></span></button></div>`).join("")}</div>`)).join("") +
 				`<p class="rrc-panel__section rrc-panel__version"><span>RR Crimes</span><span class="rrc-chip">v${VERSION}</span></p></div></section>`);
 			sheet.id = "rrc-settings";
 			// Closes only when the click began on the backdrop: a text-selection drag out of the key field must not close it.
@@ -2086,10 +2200,13 @@
 			sheet.addEventListener("mousedown", (e) => { down = e.target === sheet; });
 			sheet.addEventListener("click", (e) => { if (e.target === sheet) { if (down) this.closeSettings(); } else this.onClick(e); });
 			sheet.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches(".rrc-key__input")) void this.save(); });
+			// An Order choice, by mouse or the arrow keys (a radio group's own keys).
+			sheet.addEventListener("change", (e) => { if (e.isTrusted && e.target.name === "rrc-order-set") this.pickOrder(e.target.value, true); });
 			document.addEventListener("keydown", this.onEsc);
 			document.body.appendChild(sheet);
 			this.sheet = sheet;
 			this.drawSheet();
+			this.line();
 			q(sheet, ".rrc-key__input").focus();
 		},
 		onEsc: (e) => { if (e.key === "Escape") Panel.closeSettings(); },
@@ -2103,39 +2220,51 @@
 		drawSheet() {
 			if (!this.sheet?.isConnected) return;
 			const [state, text] = this.access(), status = q(this.sheet, ".rrc-key__status");
-			const last = q(this.sheet, ".rrc-last"), tone = "rrc-last" + (this.tone ? " rrc-" + this.tone : "");
-			if (last.textContent !== this.last) last.textContent = this.last;
-			if (last.className !== tone) last.className = tone;
 			const say = this.note || (state === "nokey" ? "No API key set. Ruthless Reborn members only: paste your Torn API key (Public Access)." : text);
 			if (status.textContent !== say) status.textContent = say;
 			status.dataset.state = this.note ? (/^(Could not|Keys are)/.test(this.note) ? "bad" : "wait") : { ok: "ok", denied: "bad", unavailable: "bad", verifying: "wait" }[state] || "";
 			const d = display();
 			for (const b of qa(this.sheet, "[data-display]")) b.setAttribute("aria-checked", String(d[b.dataset.display]));
 			for (const r of qa(this.sheet, "[data-under]")) r.hidden = !d[r.dataset.under];
+			const o = order();
+			for (const i of qa(this.sheet, '[name="rrc-order-set"]')) i.checked = i.value === o;
 		},
 		// The Order menu opens on its chosen option and closes back to its trigger. A choice ends the picker run the last
 		// press opened, as every bar button but the presses does.
 		setOrderOpen(open) {
 			this.orderOpen = open;
-			this.refresh();
+			this.drawNow();
 			q(this.box, open ? ".rrc-order input:checked" : ".rrc-order__trigger")?.focus();
 		},
-		pickOrder(value) {
+		// From the sheet (inSheet) the focus stays on the choice.
+		pickOrder(value, inSheet = false) {
 			storeSet(ORDER_STORAGE, value);
 			Runner.opened = null;
-			this.setOrderOpen(false);
+			if (inSheet) this.drawNow(); else this.setOrderOpen(false);
 		},
 		async save() {
 			const value = (this.sheet && q(this.sheet, ".rrc-key__input"))?.value.trim() || "";
-			if (!validApiKey(value)) { this.note = "Keys are 16 or 50 letters and numbers."; return this.refresh(); }
+			if (!validApiKey(value)) { this.note = "Keys are 16 or 50 letters and numbers."; return this.drawNow(); }
 			this.note = "Saving…";
-			this.refresh();
+			this.drawNow();
 			try { await applyApiKey(value); this.note = ""; } catch (e) {
 				const m = String(e?.message);
 				this.note = "Could not save the key: " + (/^Invalid/.test(m) ? "it is not a valid Torn API key." : /in progress/.test(m) ? "a key change is already in progress." :
 					/verified/.test(m) ? "the save could not be verified." : "protected storage unavailable.");
 			}
-			this.refresh();
+			this.drawNow();
+		},
+		// One member press on the main button or a parked step's (b): at most one click on Torn's page.
+		press(b, key = false) {
+			const a = this.actionOf(b), shown = b.dataset.step; // as drawn when pressed
+			if (!a) return;
+			// Left for you and the Order menu close first: the bar shrinks before the runner brings the row into view under it.
+			if (this.open || this.orderOpen) { Object.assign(this, { open: false, orderOpen: false }); this.drawNow(); }
+			// Pressed with a key, "Open items" lets Torn focus its first item once its picker is drawn, where the member's next
+			// key would choose it: the focus comes back to this button after Torn has moved it.
+			const back = key && "#rrc-bar " + (b.matches(".rrc-go") ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
+			void Runner.click(a, shown).then((r) => back && r === "opened" &&
+				waitFor(() => document.activeElement?.closest?.(sel("itemSelector")), 1500).then(() => q(document, back)?.focus()));
 		},
 		// The action a bar button presses: the main button the queue's first, a parked step's button its own.
 		actionOf(b) {
@@ -2150,24 +2279,14 @@
 			// Any other button ends the picker run the last press opened: Torn closing that picker meanwhile (its click-outside
 			// rule) is the member's doing, not a miss.
 			if (!b.matches(".rrc-go, .rrc-park")) Runner.opened = null;
-			// Left for you closes first: the click's own redraw shrinks the bar before the runner brings the row into view under it.
-			if (b.matches(".rrc-go, .rrc-park")) {
-				const a = this.actionOf(b);
-				if (a) {
-					this.open = false;
-					// Pressed with a key (no mouse: detail 0), "Open items" lets Torn focus its first item once its picker is drawn,
-					// where the member's next key would choose it: the focus comes back to this button after Torn has moved it.
-					const key = e.detail === 0 && "#rrc-bar " + (b.matches(".rrc-go") ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
-					void Runner.click(a, b.dataset.step).then((r) => key && r === "opened" &&
-						waitFor(() => document.activeElement?.closest?.(sel("itemSelector")), 1500).then(() => q(document, key)?.focus()));
-				}
-			}
+			// A mouse or a tap pressed it as it went down (mount); a click with no mouse (detail 0: Enter or Space) presses here.
+			if (b.matches(".rrc-go, .rrc-park")) { if (e.detail === 0) this.press(b, true); }
 			else if (b.matches(".rrc-order__trigger")) this.setOrderOpen(!this.orderOpen);
 			else if (b.matches("[data-display]")) {
 				const d = display();
 				d[b.dataset.display] = !d[b.dataset.display];
 				storeSet(DISPLAY_STORAGE, JSON.stringify(d));
-				this.refresh();
+				this.drawNow();
 			}
 			else if (b.matches(".rrc-reset")) {
 				// A stuck target tries its step again: only this page's mismatch notes go.
@@ -2183,7 +2302,7 @@
 					this.say("Copy failed — select and copy the log below", "warn");
 				});
 			} else if (b.matches(".rrc-save")) void this.save();
-			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.refresh(); }
+			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.drawNow(); }
 			else if (b.matches(".rrc-gear")) this.openSettings();
 			else if (b.matches(".rrc-close")) this.closeSettings();
 		},
@@ -2197,15 +2316,24 @@
 			storeDelete("rr_crimes_recipes_v1");
 			// 1.1.0 kept its recipe step counts under this key; 1.2.0 follows Torn's replies and never reads it.
 			storeDelete("rr_crimes_progress_v1");
-			let timer = null;
-			const later = () => { if (!timer) timer = setTimeout(() => { timer = null; Panel.refresh(); }, 150); };
-			// Torn re-renders the list as it answers and the bar follows; the bar's, its settings sheet's and the pop-up's own
-			// changes are ignored so it never feeds itself. The timer only redraws the bar. Rows Torn has just drawn get their
-			// stripe and pill at once, before they are painted (a pass that changes nothing writes nothing).
+			// Torn re-renders the list as it answers, and the bar and the Ledger's parts follow in the next frame, before it is
+			// painted (one redraw per frame however many changes; a pass that changes nothing writes nothing). Only changes in
+			// Torn's list of Arson targets and its item picker count, and the arrival or removal of the page, the list, the picker
+			// or the bar (the page's banner and timers around the list change nothing RR draws); RR's own parts never feed it,
+			// and nor does text changing inside a row already decorated, outside its names (timers, the fire meter).
+			const LIVE = `.arson-root ${sel("virtualList")}, ${sel("itemSelector")}`, PARTS = `.arson-root, ${sel("virtualList")}, ${sel("itemSelector")}`;
+			const watched = (n) => n.nodeType === 1 && (n.id === "rrc-bar" || n.matches(PARTS) || !!n.querySelector(PARTS));
+			const counts = (r) => {
+				const e = r.target.nodeType === 1 ? r.target : r.target.parentElement, nodes = [...r.addedNodes, ...r.removedNodes];
+				if (!e || e.closest(".rrc")) return false;
+				if (!e.closest(LIVE)) return nodes.some(watched);
+				if (r.type === "attributes") return true;
+				if (nodes.length && nodes.every((n) => n.classList?.contains("rrc"))) return false;
+				const textOnly = r.type === "characterData" || nodes.every((n) => n.nodeType === 3);
+				return !textOnly || !e.closest(".virtual-item")?.querySelector(".rrc-border") || !!e.closest(sel("titleAndScenario"));
+			};
 			new MutationObserver((records) => {
-				if (!records.some((r) => !Panel.box?.contains(r.target) && !Panel.sheet?.contains(r.target) && !Ledger.tip?.contains(r.target))) return;
-				later();
-				safe("ledger", () => Ledger.decorate(Panel.plan));
+				if (records.some(counts)) Panel.refresh();
 			}).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "aria-expanded"] });
 			Ledger.listen();
 			// The Order menu closes on a click outside it (a click inside may have redrawn the bar: its old menu is still an
@@ -2213,7 +2341,8 @@
 			document.addEventListener("click", (e) => { if (Panel.orderOpen && !e.target.closest?.(".rrc-order")) { Panel.orderOpen = false; Panel.refresh(); } });
 			document.addEventListener("keydown", (e) => { if (Panel.orderOpen && e.key === "Escape") Panel.setOrderOpen(false); });
 			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
-			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.refresh(); }));
+			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.drawNow(); }));
+			addEventListener("resize", () => Panel.refresh(), { passive: true }); // Torn's row pictures change size with the page
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
 		};
