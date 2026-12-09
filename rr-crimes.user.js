@@ -650,8 +650,9 @@
 	const ActionLog = {
 		key: (subID) => ACTIONS_STORAGE + ":" + subID,
 		get(subID) { return readList(this.key(subID)); },
-		// False until this browser saw the target's Inquire: a target started elsewhere is "Started outside RR Crimes".
-		ready(subID) { return this.get(subID).some((e) => e.crimeID === ACTION.inquire); },
+		// False until this browser saw the target's Inquire, or saw it past Inquire with nothing placed yet (the "fresh" note
+		// planNow adds): until then Torn's data decides whether it was started elsewhere (Arson.plan).
+		ready(subID) { return this.get(subID).some((e) => e.crimeID === ACTION.inquire || e.result === "fresh"); },
 		subIDs() { return readList(ACTIONS_STORAGE).filter(Number.isSafeInteger); },
 		// Adds a reply's entry unless an entry with its id is already in. Returns the entry or null.
 		add(subID, id, fields) {
@@ -812,10 +813,11 @@
 		// 1.2.0. Pure: Torn's targets (TornData.targets, in Torn's list order), each target's action log and Torn's item
 		// stock (TornData.items) in, the next game action per target out. data says whether recipes and prices are in. Each
 		// action is one press of Torn's own. Every listed target not yet collected or dismissed lands in exactly one of queue, parked,
-		// burning (a lit fire, nothing to press now), left (for the member) or waiting (no fire, nothing to press now).
+		// burning (a lit fire, nothing to press now), left (for the member) or waiting (no fire, nothing to press now). fresh lists
+		// the targets past Inquire, not seen inquired here, that Torn's data shows with nothing placed (for planNow to note).
 		plan({ targets, log, recipes, materials, items, order }) {
 			const data = Recipes.state !== "ok" ? "no-recipes" : Materials.state !== "ok" ? "no-prices" : "ok";
-			const burning = [], left = [], waiting = [], rows = [];
+			const burning = [], left = [], waiting = [], rows = [], fresh = [];
 			// How many of an item the member can use: none when Torn lists none, marks it locked, or marks it out of fuel
 			// (hasAmmo false: a Flamethrower with no fuel, its picker cell disabled).
 			const stock = (tornId) => { const i = items.find((x) => x.itemID === tornId); return i && !i.locked && i.hasAmmo !== false ? i.total : 0; };
@@ -844,8 +846,13 @@
 				if (t.failReason && !t.actions.length) return act(0, "dismiss", ACTION.prepare, 0, "Dismiss", { sub: t.failReason });
 				if (collect) return act(0, "collect", collect.crimeID, collect.nerve, "Collect");
 				if (t.failReason) return later(); // no item goes into a failed job
-				// Past Inquire with no Inquire seen in this browser: its steps so far are unknown.
-				if (!inquire && !log.ready(subID)) return skip("Started outside RR Crimes — finish by hand");
+				// Past Inquire with no Inquire seen in this browser. Torn offers Ignite only after a Place and draws a fire only after
+				// an Ignite: with neither, nothing was placed, so it is worked as if its Inquire was seen here (Breach and Plant first,
+				// the floor and the stock check as it is not started). With either, items were placed and how many is unknown.
+				if (!inquire && !log.ready(subID)) {
+					if (offered(ACTION.ignite) || fire) return skip("Started outside RR Crimes — finish by hand");
+					fresh.push(subID);
+				}
 				// A step Torn has that the log has not (its reply lost): Torn offers Ignite with no Place logged, or a fire burns
 				// with no Ignite logged. The button never repairs a recipe.
 				const logged = (crimeID) => entries.some((e) => e.crimeID === crimeID && won(e));
@@ -900,7 +907,7 @@
 			// Array sort is stable, so ties keep Torn's list order.
 			if (order === "stage") live.sort((a, b) => a.rank - b.rank);
 			else if (order === "profit") live.sort((a, b) => b.ppn - a.ppn);
-			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, waiting, data };
+			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, waiting, fresh, data };
 		},
 	};
 	// The crimes this script can drive; the panel uses the first whose detect() returns its page root.
@@ -962,6 +969,9 @@
 		if (!listSeen) return none("no-list");
 		if (TornData.empty) return none("no-targets");
 		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items, order: order(), now: Date.now() });
+		// Seen here with nothing placed: noted once in its log, as its Inquire would be, so its own Places from now on are
+		// counted (Torn then offers Ignite) and not taken for ones made elsewhere. Never a reply: a pending note still waits.
+		for (const subID of p.fresh) ActionLog.add(subID, "fresh", { crimeID: null, itemID: null, at: Date.now(), result: "fresh", damage: null });
 		for (const [subID, s] of stuck) {
 			const list = [p.queue, p.parked].find((l) => l.some((x) => x.subID === subID)), i = list ? list.findIndex((x) => x.subID === subID) : -1;
 			if (!list || sig(list[i]) !== s.sig) { stuck.delete(subID); misses.delete(subID); continue; }
@@ -1227,10 +1237,11 @@
 	};
 
 	// ---- ledger ----
-	// The Arsonist's Ledger's display features, which RR Crimes draws itself so a member needs one script: a stripe and a value
-	// pill on each target's row, a recipe pop-up, building stats and material stats in Torn's item picker, each with the
+	// The Arsonist's Ledger's display features, which RR Crimes draws itself so a member needs one script: a band border, a stripe
+	// and a value pill on each target's row, a recipe pop-up, building stats and material stats in Torn's item picker, each with the
 	// Ledger's display toggle. A row is coloured by the planner's own figure (Arson.sumsFor) and found by subID (rowOf), never
-	// from row text alone. Only RR's own elements are added, and none of them clicks Torn's page or stands over its controls.
+	// from row text alone. Only RR's own elements are added, and none of them clicks Torn's page or takes a click from its
+	// controls (the border over the card lets every click through).
 	// The Ledger's building and material data, its bands and colours and its stripe, pill and pop-up are copied from it under
 	// this licence:
 	/*
@@ -1410,15 +1421,16 @@
 
 	const Ledger = {
 		tip: null, at: null, pinned: false,
-		// What a target's row shows: a target the button leaves is neutral, its pop-up saying why (a row never looks good while
-		// the button skips it); every other one is in its recipe's band.
+		// What a target's row shows: its recipe's band by the planner's own profit per nerve, as the Ledger colours every
+		// scenario, also for a target the button leaves (its pop-up says why). Unknown with no recipe, or an item the server's
+		// list lacks or has no market price for (the figure would look free).
 		look(t, plan) {
 			const why = plan.left.find((x) => x.subID === t.subID)?.why || null, recipe = Recipes.byName.get(String(t.scenario).toLowerCase()) || null;
-			const sums = recipe && Arson.recipeSteps(recipe).every((s) => s.item !== null) ? Arson.sumsFor(t, recipe) : null;
-			return { why, recipe, sums, band: why || !sums ? "unknown" : bandOf(sums.ppn) };
+			const sums = recipe && Arson.recipeSteps(recipe).every((s) => s.item !== null && Materials.byId.get(s.resourceId).priced) ? Arson.sumsFor(t, recipe) : null;
+			return { why, recipe, sums, band: sums ? bandOf(sums.ppn) : "unknown" };
 		},
-		// Each drawn row's stripe, pill and building stats for the bar's plan, and the material stats in Torn's item picker; none
-		// until the plan is in. A row whose target is not certain (rowOf: an alike twin) gets none rather than another's.
+		// Each drawn row's border, stripe, pill and building stats for the bar's plan, and the material stats in Torn's item
+		// picker; none until the plan is in. A row whose target is not certain (rowOf: an alike twin) gets none rather than another's.
 		decorate(plan) {
 			const d = display(), ok = plan?.data === "ok", rows = new Map();
 			if (ok) for (const t of TornData.targets.values()) { const row = rowOf(t.subID); if (row) rows.set(row, t); }
@@ -1427,6 +1439,7 @@
 				if (!card) continue;
 				// The Ledger's building stats sit on the row's picture on the desktop layout; the phone's rows have no room.
 				const picture = q(card, ".crime-image"), stats = look && !q(card, sel("buildingAndResponderIcons")) ? buildingStats(t.building, d) : [];
+				own(card, "rrc-border", look && { sub: t.subID, band: look.band });
 				own(card, "rrc-stripe", look && { sub: t.subID, band: look.band, side: d.stripeLeft ? "left" : "right" });
 				own(q(card, sel("fireMeter")) || picture, "rrc-pill", look && { sub: t.subID, band: look.band }, look && PILL[look.band]);
 				own(picture, "rrc-bstats", stats.length > 0 && { sub: t.subID }, stats.map(chip).join(""));
@@ -1498,6 +1511,8 @@
 		.arson-root .crime-option-sections { position: relative; }
 		.arson-root [class*="fireMeter___"], .arson-root .crime-image { position: relative !important; }
 		${Object.entries(BAND_COLOR).map(([band, c]) => `.rrc[data-band="${band}"], .rrc [data-band="${band}"] { --rrc-band: ${c}; }`).join("\n\t\t")}
+		/* The band border: over the card's edge, inset, so Torn's 51 px rows keep their size and place; clicks pass through it. */
+		.rrc.rrc-border { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 4; box-shadow: inset 0 0 0 2px var(--rrc-band); pointer-events: none; }
 		.rrc.rrc-stripe { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: 5px; background: var(--rrc-band); cursor: help; }
 		.rrc.rrc-stripe[data-side="left"] { right: auto; left: 0; }
 		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; padding: 2px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 10px; font-weight: 700; line-height: 1; letter-spacing: .04em; white-space: nowrap; cursor: help; user-select: none; }
@@ -1851,7 +1866,7 @@
 			.rrc .rrc-go { grid-column: 1 / -1; order: -1; min-width: 0; }
 			.rrc .rrc-order__trigger { width: 100%; }
 		}
-		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -3px; }
+		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -7px; } /* inside the 2 px band border, 2 px apart: both show */
 	`;
 	const STYLE = CREST_CSS + BAR_CSS + LEDGER_CSS; // everything the bar mounts, in its one style element
 	const BRAND = `<div class="rrc-brand">${skull(30)}<span class="rrc-title"><span class="rrc-eyebrow">Ruthless Reborn</span><span class="rrc-name">Crimes · Arson</span></span></div>`;
@@ -1859,7 +1874,7 @@
 	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
 
 	const Panel = {
-		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, pyro: false,
+		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false,
 		refresh() { if (booted) safe("panel", () => this.draw()); },
 		draw() {
 			let crime = null, root = null;
@@ -1873,7 +1888,6 @@
 				Object.assign(this, { plan: null, box: null, html: "" });
 			} else {
 				const box = this.mount(root);
-				this.pyro = !!document.querySelector('[class*="pyro-"]'); // the Arsonist's Ledger's own markup: it is still running
 				const html = pass ? this.body(a, plan) : this.gated();
 				// Taken only with the HTML built from it, so a throw while building leaves the button and what it presses as they were.
 				this.plan = plan;
@@ -1994,8 +2008,6 @@
 			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
 			const notice = (text) => `<li class="rrc-notice">${icon("warn", 12)}<span>${text}</span></li>`;
 			const items = [];
-			// RR Crimes draws the Ledger's features itself: two scripts would draw them twice.
-			if (this.pyro) items.push(notice("Arsonist's Ledger detected — RR Crimes includes its features; please switch the Ledger off"));
 			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect.
 			// The band says which.
 			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice(`Can't read Torn's list in this browser — reload the page (${listenNote()})`));
