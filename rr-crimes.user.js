@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RR Crimes
 // @namespace    txm.private.rr-crimes
-// @version      1.2.1
+// @version      1.2.2
 // @author       TXM [1712536]
 // @description  One-button crime helper for Ruthless Reborn: Arson first
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/feat/rr-crimes/rr-crimes.user.js
@@ -34,7 +34,7 @@
 	PAGE.__rrCrimes = true;
 	if (root) root.dataset.rrCrimes = "1";
 
-	const VERSION = "1.2.1";
+	const VERSION = "1.2.2";
 	const AUTH_API = "https://rr-script-auth.deathapostle1.workers.dev";
 	const RECIPES_URL = "https://balaclava.app/arsonists-ledger/scenarios.json";
 	const MATERIALS_URL = AUTH_API + "/v1/crimes/arson/materials";
@@ -989,7 +989,7 @@
 	// planNow's notes alike).
 	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
 	// The plan for now, from Torn's data: empty until Torn's first list, and while Torn's latest list has no targets. A
-	// stuck target is in Left for you instead, until Torn's data plans something else for it. A target whose commit Torn
+	// stuck target is in Not worth it instead, until Torn's data plans something else for it. A target whose commit Torn
 	// has not answered waits for that answer, pressed no more, whichever page or tab made the press (a reload mid-step, or
 	// another tab's press: its reply is logged by whichever tab gets it). Only a minute after the press with no reply does
 	// the answer count as lost, and the target is left to the member for good (Dismiss and Collect still work on it).
@@ -1137,7 +1137,7 @@
 	});
 	TornData.on("gone", (subID) => { stuck.delete(subID); misses.delete(subID); late.delete(subID); });
 
-	// What the last-result line says after each result, and its colour (ok, warn, bad).
+	// What each result says (in the sheet; a warn or bad one shows over the bar's readouts for a while), and its colour.
 	const SAID = {
 		opened: ["ok", (a, i) => `Opened items · ${i.building}`],
 		chosen: ["ok", (a, i) => `Chose ${a.item} · ${i.building}`],
@@ -1193,7 +1193,8 @@
 		},
 		record(a, result, info = {}) {
 			const [tone, said] = SAID[result];
-			// A press refused while another is under way ("busy") clicked nothing: only the result line changes, and it is not logged.
+			// A press refused while another is under way ("busy", while spamming) clicked nothing: only the sheet's line says
+			// so, nothing shows over the bar, and it is not logged.
 			if (result === "busy") { Panel.line(said(a, info), tone); return result; }
 			Panel.say(said(a, info), result === "late" && !info.ok ? "warn" : tone);
 			// Only these fields reach the log (and Copy log): never the key or the session token. Written once the bar shows the result.
@@ -1312,12 +1313,12 @@
 	};
 
 	// ---- ledger ----
-	// The Arsonist's Ledger's display features, which RR Crimes draws itself so a member needs one script: a band border, a stripe
-	// and a value pill on each target's row, a recipe pop-up, building stats and material stats in Torn's item picker, each with the
-	// Ledger's display toggle. A row is coloured by the planner's own figure (Arson.sumsFor) and found by subID (rowOf), never
-	// from row text alone. Only RR's own elements are added, and none of them clicks Torn's page or takes a click from its
-	// controls (the border over the card lets every click through).
-	// The Ledger's building and material data, its bands and colours and its stripe, pill and pop-up are copied from it under
+	// The Arsonist's Ledger's display features, which RR Crimes draws itself so a member needs one script: a value pill in the
+	// band's colour on each target's row (the only place the profit colour shows, since 1.2.2), a recipe pop-up, building stats
+	// and material stats in Torn's item picker, each with the Ledger's display toggle. A pill's band is the planner's own figure
+	// (Arson.sumsFor) and its row is found by subID (rowOf), never from row text alone. Only RR's own elements are added, and
+	// none of them clicks Torn's page or takes a click from its controls.
+	// The Ledger's building and material data, its bands and colours and its pill and pop-up are copied from it under
 	// this licence:
 	/*
 	MIT License
@@ -1417,8 +1418,6 @@
 	];
 	const BAND_COLOR = { negative: "#f66", low: "#fa0", good: "#3c9", excellent: "#c9f", unknown: "#666" };
 	const PILL = { negative: "-", low: "$", good: "$$", excellent: "$$$", unknown: "?" };
-	// A band colour (#rgb) at this opacity: plain rgba, which every browser reads.
-	const tint = (c, a) => `rgba(${[...c.slice(1)].map((x) => parseInt(x + x, 16)).join(", ")}, ${a})`;
 	const MATERIAL_COLOR = { gasoline: "#d4694b", diesel: "#d7ce45", kerosene: "#5fa1e5", potassium_nitrate: "#aa9988", magnesium: "#c9c9c9",
 		thermite: "#aba872", oxygen: "#799f71", methane: "#6095c5", hydrogen: "#a49707" };
 	// The Ledger's bands, the same for every member: a loss, up to $5k, up to $10k and over $10k per nerve.
@@ -1432,9 +1431,7 @@
 	// browser. [section title, what it is about, [setting, label, on at first, the setting it sits under]].
 	const DISPLAY_STORAGE = "rr_crimes_display_v1";
 	const DISPLAY = [
-		["Row colours", "Each target's ring, stripe and $ pill show its profit per nerve in the Ledger's colours. Hover or tap the pill or stripe for its recipe.",
-			[["stripeLeft", "Stripe on the left", false]]],
-		["Recipe pop-up", "What the recipe pop-up shows.", [["scenarioName", "Scenario name", true], ["optionalBadges", "\"optional\" badges", true],
+		["Recipe pop-up", "Each target's $ pill shows its profit per nerve in the Ledger's colours. Hover or tap it for the recipe; this is what that shows.", [["scenarioName", "Scenario name", true], ["optionalBadges", "\"optional\" badges", true],
 			["stack", "Each item on its own line", true], ["prices", "Item prices", true], ["icons", "Item pictures", false], ["colours", "Coloured fuel names", false]]],
 		["Building stats", "The Ledger's figures for each building, on the row's picture (not on phones).", [["building", "Show building stats", false],
 			["responseTime", "Response time (RES)", true, "building"], ["flammability", "Flammability (FLM)", true, "building"], ["rurality", "Rurality (RUR)", true, "building"],
@@ -1468,7 +1465,7 @@
 	// The pop-up for a target: why the button leaves it (if it does), the Ledger's recipe card with the button's figures,
 	// the building's stats and where it all comes from.
 	function recipeCard(t, { why, recipe, sums }, d) {
-		const out = why ? [`<p class="rrc-tip__why">${icon("warn", 12)}<span>Left for you: ${esc(why)}</span></p>`] : [];
+		const out = why ? [`<p class="rrc-tip__why">${icon("warn", 12)}<span>Not worth it: ${esc(why)}</span></p>`] : [];
 		if (!recipe) out.push(`<p class="rrc-tip__name">This scenario isn't covered by Arsonist's Ledger yet — no scenario data available.</p>`);
 		else {
 			const a = recipe.actions, pay = recipe.payoutMax > recipe.payoutMin ? `${payout$(recipe.payoutMin)}–${payout$(recipe.payoutMax)}` : payout$(recipe.payoutMin);
@@ -1510,8 +1507,8 @@
 			const sums = recipe && Arson.recipeSteps(recipe).every((s) => s.item !== null && Materials.byId.get(s.resourceId).priced) ? Arson.sumsFor(t, recipe) : null;
 			return { why, recipe, sums, band: sums ? bandOf(sums.ppn) : "unknown" };
 		},
-		// Each drawn row's border, stripe, pill and building stats for the bar's plan, and the material stats in Torn's item
-		// picker; none until the plan is in. A row whose target is not certain (rowOf: an alike twin) gets none rather than another's.
+		// Each drawn row's pill and building stats for the bar's plan, and the material stats in Torn's item picker; none until
+		// the plan is in. A row whose target is not certain (rowOf: an alike twin) gets none rather than another's.
 		decorate(plan) {
 			const d = display(), ok = plan?.data === "ok", rows = new Map();
 			if (ok) for (const [subID, row] of drawnRows()) rows.set(row, TornData.targets.get(subID));
@@ -1527,11 +1524,6 @@
 				cards.push({ card, t, look, picture, stats: box?.[2] > 0 ? stats : [], box });
 			}
 			for (const { card, t, look, picture, stats, box } of cards) {
-				own(card, "rrc-border", look && { sub: t.subID, band: look.band });
-				// The band's tint behind the building and scenario names: a data attribute on Torn's name block (a colour, no layout).
-				const name = q(card, sel("titleAndScenario")), band = look?.band;
-				if (name && name.dataset.rrcBand !== band) { if (band) name.dataset.rrcBand = band; else delete name.dataset.rrcBand; }
-				own(card, "rrc-stripe", look && { sub: t.subID, band: look.band, side: d.stripeLeft ? "left" : "right" });
 				own(q(card, sel("fireMeter")) || picture, "rrc-pill", look && { sub: t.subID, band: look.band }, look && PILL[look.band]);
 				own(card, "rrc-bstats", stats.length > 0 && { sub: t.subID }, stats.map(chip).join(""), stats.length ? `left: ${box[0]}px; top: ${box[1]}px; width: ${box[2]}px; ` +
 					`height: ${box[3]}px; grid-template-columns: repeat(${box[2] >= 90 ? 2 : 1}, max-content);` : "");
@@ -1555,9 +1547,9 @@
 				strip.dataset.sig = html;
 			}
 		},
-		// The pop-up: on hover of RR's own pill or stripe, or a tap on it (phone). A tap is RR's alone: Torn's page never sees it.
+		// The pop-up: on hover of RR's own pill, or a tap on it (phone). A tap is RR's alone: Torn's page never sees it.
 		listen() {
-			const mark = (e) => e.target.closest?.(".rrc-pill, .rrc-stripe");
+			const mark = (e) => e.target.closest?.(".rrc-pill");
 			document.addEventListener("mouseover", (e) => { const m = mark(e); if (m && m !== this.at) safe("tip", () => this.show(m)); });
 			document.addEventListener("mouseout", (e) => { const m = mark(e); if (m && m === this.at && !this.pinned && !m.contains(e.relatedTarget)) this.hide(); });
 			document.addEventListener("click", (e) => {
@@ -1585,7 +1577,7 @@
 			this.tip.hidden = false;
 			this.place();
 		},
-		// Above its pill or stripe (below when there is no room), kept on screen, on whole pixels (text between pixels blurs).
+		// Above its pill (below when there is no room), kept on screen, on whole pixels (text between pixels blurs).
 		place() {
 			if (!this.at?.isConnected) return this.hide();
 			const r = this.at.getBoundingClientRect(), w = this.tip.offsetWidth, h = this.tip.offsetHeight;
@@ -1603,19 +1595,20 @@
 		.arson-root .crime-option-sections { position: relative; }
 		.arson-root [class*="fireMeter___"], .arson-root .crime-image { position: relative !important; }
 		${Object.entries(BAND_COLOR).map(([band, c]) => `.rrc[data-band="${band}"], .rrc [data-band="${band}"] { --rrc-band: ${c}; }`).join("\n\t\t")}
-		/* The band ring, in OC Autopilot's look: a rounded 2 px ring and, in dark mode, a soft glow (inward: Torn's 51 px rows
-		   clip and overlap), 3 px inside the card so nothing reaches the next row. Over Torn's picture; clicks pass through it. */
-		.rrc.rrc-border { position: absolute; top: 3px; right: 3px; bottom: 3px; left: 3px; z-index: 4; border-radius: 6px; box-shadow: 0 0 0 2px var(--rrc-band); pointer-events: none; }
-		body.dark-mode .rrc.rrc-border { box-shadow: 0 0 0 2px var(--rrc-band), inset 0 0 10px -3px var(--rrc-band); }
-		/* The card the button presses next: a 3 px gold ring, a bright gold glow and a gold wash, over the stripe too. */
-		.arson-root .rrc-aim > .rrc.rrc-border { z-index: 6; box-shadow: 0 0 0 3px #C9A95C, inset 0 0 0 1px rgba(255, 255, 255, .45), inset 0 0 14px 2px rgba(201, 169, 92, .75); background: rgba(201, 169, 92, .16); }
-		/* The band's tint behind the names, as OC Autopilot tints a slot's header: strongest at the names, fading out. */
-		${Object.entries(BAND_COLOR).map(([band, c]) => `.arson-root [data-rrc-band="${band}"] { border-radius: 3px; background: linear-gradient(90deg, ${tint(c, 0.22)}, ${tint(c, 0)}); }`).join("\n\t\t")}
-		.rrc.rrc-stripe { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: 5px; background: var(--rrc-band); cursor: help; }
-		.rrc.rrc-stripe[data-side="left"] { right: auto; left: 0; }
-		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; min-width: 16px; padding: 2px 3px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 11px; font-weight: 700; line-height: 1; letter-spacing: 0; text-align: center; white-space: nowrap; cursor: help; user-select: none; }
+		/* The row the button presses next (Torn's own row element, which carries its colour): Torn's own hover shade for its
+		   kind of row (plain, ready to collect, failed), from Torn's own colours, as if the pointer were on it, its building
+		   picture's mask with it. Torn's colours of 2026-12 stand in where the page has none. A colour only: nothing moves. */
+		.arson-root { --rrc-aim-row: var(--crimes-crimeOption-hover-bgColor, #fff); --rrc-aim-collect: var(--arson-pending-collect-color-hover, #dceac8); --rrc-aim-failed: var(--arson-failed-target-color-hover, #f4d2d2); }
+		body.dark-mode .arson-root { --rrc-aim-row: var(--crimes-crimeOption-hover-bgColor, #2a2a2a); --rrc-aim-collect: var(--arson-pending-collect-color-hover, #43512f); --rrc-aim-failed: var(--arson-failed-target-color-hover, #5b3939); }
+		.arson-root .crime-option[data-rrc-aim] { --rrc-aim: var(--rrc-aim-row); }
+		.arson-root .pending-collect .crime-option[data-rrc-aim] { --rrc-aim: var(--rrc-aim-collect); }
+		.arson-root .failed-target .crime-option[data-rrc-aim] { --rrc-aim: var(--rrc-aim-failed); }
+		.arson-root .crime-option[data-rrc-aim], .arson-root .crime-option[data-rrc-aim]:hover { background-color: var(--rrc-aim) !important; }
+		.arson-root .crime-option[data-rrc-aim] :is([class*="buildingMask___"], [class*="damageShape___"]) { fill: var(--rrc-aim) !important; }
+		/* The value pill: the only place the profit colour shows, as the band's edge and a light wash of it. */
+		.rrc.rrc-pill { position: absolute; top: 3px; right: 3px; z-index: 10; min-width: 16px; padding: 2px 3px; border: 1px solid var(--rrc-band, var(--rrc-line)); border-radius: 3px; background: var(--rrc-surface); background: color-mix(in srgb, var(--rrc-band) 18%, var(--rrc-surface)); color: var(--rrc-text); font-size: 11px; font-weight: 700; line-height: 1; letter-spacing: 0; text-align: center; white-space: nowrap; cursor: help; user-select: none; }
 		/* Building stats: on the card over Torn's picture (its box is set from the picture's; outside it, as Torn fades the
-		   picture and all in it), under the ring. */
+		   picture and all in it), under the pill. */
 		.rrc.rrc-bstats { position: absolute; z-index: 3; display: grid; align-content: center; gap: 2px; padding: 4px 5px; overflow: hidden; pointer-events: none; }
 		.rrc .rrc-bchip { padding: 1px 3px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); font-size: 11px; font-weight: 700; line-height: 1.15; white-space: nowrap; }
 		.rrc .rrc-bchip b { font-weight: 600; color: var(--rrc-muted); }
@@ -1658,7 +1651,9 @@
 	// ---- panel ----
 	let booted = false; // set by Boot; until then (and in the node suite) the bar stays out of the page
 	const CREST_FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&display=swap";
-	const ORDERS = [["stage", "Collect first"], ["profit", "Most profit first"], ["list", "Top to bottom"]];
+	// [setting, its name in the menus, its short name on the bar's one line].
+	const ORDERS = [["stage", "Collect first", "Collect first"], ["profit", "Most profit first", "Most profit"], ["list", "Top to bottom", "Top down"]];
+	const FLASH_MS = 4000; // a press's problem shows over the bar's readouts this long
 	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
 	const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 	// Crest display, as Attack Advisor draws it: the faction skull (64px webp) and the stroke icons the bar and sheet use.
@@ -1676,6 +1671,7 @@
 		flame: '<path d="M12 3c.8 3 4.5 4.6 4.5 9a4.5 4.5 0 0 1-9 0c0-2.2 1.1-3.4 2.2-4.4 0 1.6 1 2.6 2.1 2.6 0-2.7-1-4.6.2-7.2z"/>',
 		pin: '<path d="M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z"/><circle cx="12" cy="10" r="2"/>',
 		siren: '<path d="M7 18v-6a5 5 0 0 1 10 0v6"/><path d="M5 18h14v3H5z"/><path d="M12 2v2M4 6l1.5 1.5M20 6l-1.5 1.5"/>',
+		sort: '<path d="M4 6h16M7 12h10M10 18h4"/>',
 	};
 	const icon = (name, size = 14, cls = "") => `<svg class="rrc-icon${cls ? " " + cls : ""}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
 	const skull = (size) => `<img class="rrc-skull" src="${SKULL}" width="${size}" height="${size}" alt="" draggable="false">`;
@@ -1938,15 +1934,83 @@
 		.rrc .rrc-keyuse__text { font-size: 11px; line-height: 1.45; color: var(--rrc-muted); }
 		@media (prefers-reduced-motion: reduce) { .rrc *, .rrc *::before, .rrc *::after { transition: none !important; } }
 	`;
-	// RR Crimes' own parts, on the same tokens: the sticky host, the Order menu (Crest's trigger and radio pop-up), the main
-	// button, the band's lists, the gear's Display section and the aim outline on Torn's card.
+	// RR Crimes' own parts, on the same tokens: the sticky host, the one-line bar (readouts, the Your call and Not worth it
+	// pop-over, the flash), the Order menu (Crest's trigger and radio pop-up), the main button and the gear's sheet.
 	const BAR_CSS = `
 		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
-		.rrc .rrc-target { max-width: 280px; }
-		.rrc .rrc-target .rrc-sub { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+		/* Signed in, one line as wide as Torn's list (784 px on a desktop): the brand, the readouts, then Order, the main button
+		   and the gear. Nothing under it: a lasting problem takes the readouts' place, a press's own shows over them a while. */
+		.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand info controls"; grid-template-rows: 52px; column-gap: 10px; padding: 0 8px; }
+		.rrc .rrc-info { grid-area: info; align-self: stretch; display: flex; min-width: 0; border-left: 1px solid var(--rrc-line); border-right: 1px solid var(--rrc-line); }
+		.rrc .rrc-info .rrc-readouts { flex: 0 1 auto; min-width: 0; border-right: 0; }
+		.rrc .rrc-info .rrc-cell { flex: none; padding: 0 7px; }
+		.rrc .rrc-info .rrc-readouts > .rrc-cell:first-child { border-left: 0; }
+		/* Torn's 784 px leaves room for the skull alone; the name stays for screen readers (as on a phone). */
+		@container rrc (max-width: 959px) { .rrc .rrc-bar--live .rrc-title { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }
+		.rrc .rrc-info .rrc-value { font-size: 13px; }
+		/* A long target name is cut short (its full name and scenario on hover), never pushing the button. */
+		.rrc .rrc-info .rrc-target { flex: 0 1 auto; min-width: 40px; max-width: 170px; }
+		.rrc .rrc-target .rrc-value { display: block; min-width: 0; }
+		.rrc .rrc-target .rrc-value b { display: block; overflow: hidden; text-overflow: ellipsis; }
+		/* A lasting problem, or what the bar waits for, in the readouts' place. */
+		.rrc .rrc-state { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; padding: 0 10px; font-size: 11.5px; font-weight: 600; line-height: 1.25; color: var(--rrc-muted); }
+		.rrc .rrc-state[data-tone="warn"] { color: var(--rrc-close); }
+		.rrc .rrc-state .rrc-icon { flex: none; }
+		.rrc :is(.rrc-state, .rrc-flash) > span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+		/* A press's problem, over the readouts for a few seconds (in the same grid area: nothing moves). */
+		.rrc .rrc-flash { grid-area: info; z-index: 2; align-self: stretch; display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; padding: 0 10px; border-left: 2px solid var(--rrc-close); background: var(--rrc-surface); background: color-mix(in srgb, var(--rrc-close) 10%, var(--rrc-surface)); font-size: 12px; font-weight: 700; line-height: 1.25; color: var(--rrc-text); }
+		.rrc .rrc-flash[data-tone="bad"] { border-left-color: var(--rrc-below); background: color-mix(in srgb, var(--rrc-below) 12%, var(--rrc-surface)); }
+		.rrc .rrc-flash .rrc-icon { flex: none; color: var(--rrc-close); }
+		.rrc .rrc-flash[data-tone="bad"] .rrc-icon { color: var(--rrc-below); }
+		/* Your call and Not worth it: readouts that open one pop-over (parked steps with their buttons, then the targets the
+		   button leaves, with why). */
+		.rrc .rrc-more { position: relative; display: flex; flex: none; margin-left: auto; }
+		.rrc .rrc-toggle { align-self: stretch; margin: 0; border: 0; border-left: 1px solid var(--rrc-line); border-radius: 0; background: none; color: inherit; font: inherit; text-align: left; appearance: none; }
+		.rrc .rrc-toggle:hover:not(:disabled) { background: var(--rrc-surface-2); }
+		.rrc .rrc-toggle[aria-expanded="true"] { background: var(--rrc-surface-2); box-shadow: inset 0 -2px 0 var(--rrc-accent); }
+		.rrc .rrc-toggle:focus-visible { outline-offset: -2px; }
+		.rrc .rrc-toggle:disabled .rrc-value { color: var(--rrc-muted); }
+		.rrc .rrc-toggle--park .rrc-value { color: var(--rrc-accent-fg); }
+		.rrc .rrc-more__pop { left: auto; right: 0; gap: 6px; min-width: 260px; max-width: min(380px, calc(100cqw - 16px)); max-height: 60vh; overflow-y: auto; padding: 8px 10px; }
+		.rrc .rrc-more__pop:focus { outline: none; }
+		.rrc .rrc-more__head { font-size: 11px; font-weight: 700; letter-spacing: .02em; color: var(--rrc-accent-fg); }
+		.rrc .rrc-more__head:not(:first-child) { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--rrc-line); }
+		.rrc :is(.rrc-leftfor, .rrc-parklist) { display: grid; gap: 4px; font-size: 12px; line-height: 1.35; color: var(--rrc-muted); }
+		.rrc :is(.rrc-leftfor, .rrc-parklist) li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; }
+		.rrc :is(.rrc-leftfor, .rrc-parklist) b { font-weight: 700; color: var(--rrc-text); }
+		.rrc .rrc-leftfor:empty { display: none; }
+		.rrc .rrc-mini { height: 26px; padding: 0 8px; font-size: 11px; }
+		.rrc .rrc-btn--ghost:disabled { opacity: .5; }
+		.rrc .rrc-bar--live .rrc-controls { gap: 6px; padding-bottom: 0; } /* Crest's narrow-desktop layout pads it for a row of its own */
 		.rrc .rrc-pick .rrc-trigger__text { flex: 1 1 auto; }
 		.rrc .rrc-order .rrc-trigger__value { max-width: none; }
 		.rrc .rrc-order .rrc-pop__row { grid-template-columns: minmax(0, 1fr) 14px; }
+		.rrc .rrc-order__icon { display: none; }
+		/* The main button: a fixed width, so it never moves or resizes between presses (its longest everyday step, "Open
+		   items · Windproof Lighter", fits); what it does, then where, beneath. */
+		.rrc .rrc-go { width: 232px; height: 44px; justify-content: flex-start; padding: 0 12px; font-size: 13px; font-weight: 800; }
+		.rrc .rrc-go__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; text-align: left; }
+		.rrc :is(.rrc-go__verb, .rrc-go__meta) { overflow: hidden; text-overflow: ellipsis; }
+		.rrc .rrc-go__meta { font-size: 11px; font-weight: 600; opacity: .85; }
+		/* Narrow (a phone, TornPDA): two lines, the skull, readouts, Order (as its icon: its menu shows the choice) and the
+		   gear, then the main button the bar's full width. */
+		@container rrc (max-width: 719px) {
+			.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-areas: "brand info order gear" "go go go go"; grid-template-rows: 48px auto; column-gap: 6px; padding: 0 8px; }
+			.rrc .rrc-bar--live .rrc-controls { display: contents; }
+			.rrc .rrc-bar--live .rrc-order { grid-area: order; position: static; }
+			.rrc .rrc-bar--live .rrc-gear { grid-area: gear; }
+			.rrc .rrc-bar--live .rrc-go { grid-area: go; width: auto; margin-bottom: 8px; }
+			.rrc .rrc-bar--live .rrc-info { border-right: 0; }
+			.rrc .rrc-info .rrc-cell { padding: 0 6px; }
+			.rrc .rrc-info .rrc-target { display: none; }
+			.rrc .rrc-info:has(.rrc-toggle--park) .rrc-ready { display: none; } /* room for Your call: the button shows what is ready */
+			.rrc .rrc-bar--live .rrc-gear { width: 40px; }
+			.rrc .rrc-more { position: static; }
+			.rrc .rrc-bar--live .rrc-pop { top: calc(100% - 4px); left: 0; right: 0; width: auto; min-width: 0; max-width: none; }
+			.rrc .rrc-order__trigger { width: 36px; padding: 0; justify-content: center; }
+			.rrc .rrc-order__trigger :is(.rrc-trigger__text, .rrc-trigger__chev) { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+			.rrc .rrc-order__icon { display: flex; color: var(--rrc-muted); }
+		}
 		/* The sheet's sections, as OC Autopilot's: a title and a line on what it does, then its settings in one framed list. */
 		.rrc .rrc-panel__section { padding: 18px 0; }
 		.rrc .rrc-panel__intro { display: grid; gap: 4px; }
@@ -1965,29 +2029,12 @@
 		.rrc .rrc-choice__name { font-size: 12.5px; font-weight: 700; }
 		.rrc .rrc-choice__check { color: var(--rrc-primary-fg); visibility: hidden; }
 		.rrc .rrc-choice input:checked ~ .rrc-choice__check { visibility: visible; }
-		.rrc .rrc-go { flex: 0 1 auto; justify-content: flex-start; gap: 10px; height: 44px; min-width: 260px; padding: 0 16px; font-size: 15px; font-weight: 800; }
-		.rrc .rrc-go > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
-		.rrc .rrc-go__verb { flex: 0 1 auto; }
-		.rrc .rrc-go__meta { flex: 0 3 auto; margin-left: auto; font-size: 11px; font-weight: 600; opacity: .85; }
-		.rrc .rrc-mini { height: 22px; padding: 0 8px; font-size: 11px; }
-		.rrc .rrc-btn--ghost:disabled { opacity: .5; }
-		.rrc .rrc-leftfor { display: grid; gap: 2px; max-height: 30vh; overflow-y: auto; font-size: 11.5px; color: var(--rrc-muted); }
-		.rrc .rrc-leftfor li { display: flex; align-items: center; gap: 8px; }
-		.rrc .rrc-leftfor b { font-weight: 700; color: var(--rrc-text); }
-		.rrc .rrc-last { min-height: 1.35em; font-size: 12px; font-weight: 700; color: var(--rrc-text); } /* room kept while empty: the first click does not move the list */
+		/* The sheet's copy of the latest result (Copy log's too). */
+		.rrc .rrc-last { font-size: 12px; font-weight: 700; color: var(--rrc-text); }
 		.rrc .rrc-last.rrc-ok { color: var(--rrc-ok); }
 		.rrc .rrc-last.rrc-warn { color: var(--rrc-close); }
 		.rrc .rrc-last.rrc-bad { color: var(--rrc-below); }
 		.rrc .rrc-logtext { display: block; width: 100%; min-height: 120px; margin: 0; padding: 8px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-sunken); color: var(--rrc-text); font: 11px/1.4 ui-monospace, Consolas, monospace; resize: vertical; -webkit-user-select: text; user-select: text; }
-		/* Phone: the main button gets the whole first control row; Order and the gear share the second. */
-		@container rrc (max-width: 640px) {
-			.rrc .rrc-target { display: none; }
-			.rrc .rrc-controls { grid-template-columns: minmax(0, 1fr) auto; }
-			.rrc .rrc-go { grid-column: 1 / -1; order: -1; min-width: 0; }
-			.rrc .rrc-order__trigger { width: 100%; }
-		}
-		.rrc-aim { outline: 3px solid #C9A95C !important; outline-offset: -3px; } /* a card not decorated yet (prices not in) */
-		.rrc-aim:has(> .rrc-border) { outline: none !important; } /* decorated: its gold ring; a browser without :has keeps both */
 	`;
 	const STYLE = CREST_CSS + BAR_CSS + LEDGER_CSS; // everything the bar mounts, in its one style element
 	const BRAND = `<div class="rrc-brand">${skull(30)}<span class="rrc-title"><span class="rrc-eyebrow">Ruthless Reborn</span><span class="rrc-name">Crimes · Arson</span></span></div>`;
@@ -1995,7 +2042,10 @@
 	const GATE_ICON = { nokey: "key", denied: "lock", verifying: "timer", unavailable: "warn" };
 
 	const Panel = {
+		// open: which readout opened the Your call / Not worth it pop-over ("park" or "left"), or false. flash: a press's problem
+		// shown over the readouts ({ text, tone }) until FLASH_MS after it, or null.
 		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, frame: 0, clickOwed: false,
+		flash: null, flashTimer: 0,
 		// Torn's changes and replies redraw the bar once per frame, however many come in it (a hidden tab draws when shown).
 		refresh() { if (booted && !this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; safe("panel", () => this.draw()); }); },
 		// At once: the member's own actions and each press's result, so the bar already shows the next step.
@@ -2021,9 +2071,10 @@
 				// Taken only with the HTML built from it, so a throw while building leaves the button and what it presses as they were.
 				this.plan = plan;
 				if (html !== this.html) { // unchanged: leave the DOM alone
-					// Keyboard users keep their place: on the button they press over and over, or in the Order menu.
+					// Keyboard users keep their place: on the button they press over and over, in the Order menu or in the pop-over.
 					const f = box.contains(document.activeElement) ? document.activeElement : null;
-					const keep = f && (f.matches(".rrc-order input") ? `.rrc-order input[value="${f.value}"]` : [".rrc-go", ".rrc-order__trigger"].find((s) => f.matches(s)));
+					const keep = f && (f.matches(".rrc-order input") ? `.rrc-order input[value="${f.value}"]` : f.matches(".rrc-park") ? `.rrc-park[data-i="${f.dataset.i}"]` :
+						[".rrc-go", ".rrc-order__trigger", ".rrc-toggle--park", ".rrc-toggle--left", ".rrc-more__pop"].find((s) => f.matches(s)));
 					const go = q(box, ".rrc-go");
 					box.innerHTML = this.html = html;
 					// The main button stays the same element across redraws: the new one's text and step move onto it.
@@ -2036,30 +2087,39 @@
 					}
 					if (keep) q(box, keep)?.focus();
 				}
-				box.toggleAttribute("data-pop-open", this.orderOpen); // the open menu over Torn's list
+				box.toggleAttribute("data-pop-open", this.orderOpen || !!this.open); // an open menu over Torn's list
 			}
-			// On the card, while Torn draws its row: the row's own children would paint over its outline.
+			// On Torn's own row element (its colour is on it), while Torn draws the row.
 			const row = a && rowOf(a.subID);
-			this.setAim(row ? q(row, ".crime-option-sections") : null);
+			this.setAim(row ? q(row, ".crime-option") : null);
 			this.line();
 			this.drawSheet();
 			safe("ledger", () => Ledger.decorate(this.plan));
 		}); },
-		setAim(card) {
-			if (card === this.aim && (!card || card.classList.contains("rrc-aim"))) return;
-			this.aim?.classList.remove("rrc-aim");
-			card?.classList.add("rrc-aim");
-			this.aim = card;
+		// A data attribute, not a class: React rewrites the row's class list (pulse, locked…) but leaves an attribute it
+		// does not know alone.
+		setAim(option) {
+			if (option === this.aim && (!option || option.hasAttribute("data-rrc-aim"))) return;
+			this.aim?.removeAttribute("data-rrc-aim");
+			option?.setAttribute("data-rrc-aim", "");
+			this.aim = option;
 		},
-		say(text, tone = "") { Object.assign(this, { last: text, tone }); this.drawNow(); },
-		// The result line in the bar and an open sheet, written directly (a busy press changes nothing else).
+		// A result: kept for the sheet's line; a problem (warn or bad) also shows over the bar's readouts for FLASH_MS, and any
+		// other result ends one shown.
+		say(text, tone = "") {
+			const problem = tone === "warn" || tone === "bad";
+			clearTimeout(this.flashTimer);
+			Object.assign(this, { last: text, tone, flash: problem ? { text, tone } : null });
+			if (problem) this.flashTimer = setTimeout(() => { this.flash = null; this.refresh(); }, FLASH_MS);
+			this.drawNow();
+		},
+		// The result line in an open sheet, written directly (a busy press changes nothing else).
 		line(text = this.last, tone = this.tone) {
 			Object.assign(this, { last: text, tone });
-			for (const last of [this.box, this.sheet].map((p) => p?.isConnected && q(p, ".rrc-last")).filter(Boolean)) {
-				const cls = "rrc-last" + (tone ? " rrc-" + tone : "");
-				if (last.textContent !== text) last.textContent = text;
-				if (last.className !== cls) last.className = cls;
-			}
+			const last = this.sheet?.isConnected && q(this.sheet, ".rrc-last"), cls = "rrc-last" + (tone ? " rrc-" + tone : "");
+			if (!last) return;
+			if (last.textContent !== text) last.textContent = text;
+			if (last.className !== cls) last.className = cls;
 		},
 		mount(root) {
 			let style = document.getElementById("rrc-style");
@@ -2133,8 +2193,9 @@
 			return `<section class="rrc-bar rrc-bar--gated" aria-label="RR Crimes" data-access="${state}">${BRAND}<div class="rrc-controls">${GEAR}</div>` +
 				`<div class="rrc-band"><p class="rrc-gate" role="status"><span class="rrc-gate__icon">${icon(GATE_ICON[state], 16)}</span><span>${esc(text)}</span></p></div></section>`;
 		},
-		// Signed in (layout A): brand, readouts (Target, Step, Profit, Ready), controls (Order, the main button, the gear)
-		// and the band (Next, waiting on Torn, parked steps, Left for you, the last result). Reads state only, so the node suite calls it.
+		// Signed in, on one line: the brand; the readouts (Target, Step, Profit, Ready, then Your call and Not worth it, which
+		// open their pop-over), or a lasting problem in their place; Order, the main button and the gear. A press's problem shows
+		// over the readouts a while (flash). Reads state only, so the node suite calls it.
 		body(a, p = this.plan) {
 			const o = order(), named = (subID) => TornData.targets.get(subID) || { building: "", scenario: "" }, t = a && named(a.subID);
 			// A failed target's recipe and profit mean nothing any more: its Step and Profit show "—".
@@ -2145,61 +2206,56 @@
 			// Recipe steps done: the target's successful Place, Ignite, Stoke and Dampen replies.
 			const done = a ? ActionLog.get(a.subID).filter((e) => STEP_KINDS.some((k) => ACTION[k] === e.crimeID) && won(e)).length : 0;
 			const at = !a ? 0 : a.kind === "collect" ? total : STEP_KINDS.includes(a.kind) ? done + 1 : 0;
-			const ppn = recipe && p.data === "ok" ? Arson.sumsFor(t, recipe).ppn : null; // the planner's figure, as the rows show
-			const cell = (label, value, sub = "", cls = "", title = "") => `<div class="rrc-cell${cls}"${title ? ` title="${esc(title)}"` : ""}><dt class="rrc-label">${label}</dt>` +
-				`<dd class="rrc-value"><b>${esc(value)}</b><span class="rrc-sub">${esc(sub)}</span></dd></div>`;
-			const readouts = `<dl class="rrc-readouts">${
-				cell("Target", t ? t.building : "—", t ? t.scenario : "", " rrc-target", t ? `${t.building} · ${t.scenario}` : "")}${
-				cell("Step", a && steps.length ? `${at} of ${total}` : "—", a ? a.kind : "")}${
-				cell("Profit", ppn === null ? "—" : usdK(ppn), ppn === null ? "" : "per nerve")}${
-				cell("Ready", String(p.queue.length), p.queue.length === 1 ? "target" : "targets")}</dl>`;
+			const ppn = recipe && p.data === "ok" ? Arson.sumsFor(t, recipe).ppn : null; // the planner's figure, as the pill shows
+			const cell = (label, value, cls = "", title = "") => `<div class="rrc-cell${cls}"${title ? ` title="${esc(title)}"` : ""}><dt class="rrc-label">${label}</dt>` +
+				`<dd class="rrc-value"><b>${esc(value)}</b></dd></div>`;
+			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect. Until
+			// it is over, the readouts' place says which.
+			const [what, loading] = p.data === "no-recipes" ? ["Recipes", Recipes.state === "loading"] : ["Prices", Materials.state === "loading"];
+			const state = p.data === "ok" ? null : p.data === "no-list" ? (nowMs() < listDue ? ["timer", "Waiting for Torn's list…"] :
+				["warn", `Can't read Torn's list in this browser — reload the page (${listenNote()})`]) : p.data === "no-targets" ? ["info", "No arson targets right now"] :
+				loading ? ["timer", `Loading ${what.toLowerCase()}…`] : ["warn", `${what} unavailable — retrying`];
+			const readouts = state ? `<p class="rrc-state" role="status" data-tone="${state[0] === "warn" ? "warn" : ""}" title="${esc(state[1])}">${icon(state[0], 14)}<span>${esc(state[1])}</span></p>` :
+				`<dl class="rrc-readouts">${cell("Target", t ? t.building : "—", " rrc-target", t ? `${t.building} · ${t.scenario}` : "")}${
+					cell("Step", a && steps.length ? `${at} of ${total}` : "—")}${cell("Profit", ppn === null ? "—" : usdK(ppn), "", "Profit per nerve")}${cell("Ready", String(p.queue.length), " rrc-ready")}</dl>`;
+			// Your call (parked steps, the member's to time, each with its own button) and Not worth it (the targets the button
+			// leaves, with why; a stuck one's Reset tries its step again): readouts that open one pop-over.
+			const parked = p.parked.map((x, i) => {
+				const n = named(x.subID), when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(String(n.scenario).toLowerCase())?.actions.stokeTime || "later");
+				const next = stepOf(x), press = { open: "Open items", choose: "Choose " + x.item }[next] || (x.kind === "dampen" ? "Dampen now" : "Stoke now");
+				return `<li><span>${esc(when)}: <b>${esc(n.building)}</b> · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}" data-step="${next}">${esc(press)}</button></li>`;
+			}).join("");
+			const left = p.left.map((x) => {
+				const n = named(x.subID);
+				return `<li><span><b>${esc(n.building)}</b> · ${esc(n.scenario)}: ${esc(x.why)}</span>${x.stuck ?
+					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-reset" data-sub="${x.subID}" data-name="${esc(n.building)}" aria-label="Reset ${esc(n.building)}">Reset</button>` : ""}</li>`;
+			}).join("");
+			const toggle = (kind, label, n) => `<button type="button" class="rrc-cell rrc-toggle rrc-toggle--${kind}" aria-controls="rrc-more-pop" aria-expanded="${this.open === kind}"${n ? "" : " disabled"}>` +
+				`<span class="rrc-label">${label}</span><span class="rrc-value"><b>${n}</b></span></button>`;
+			const more = `<div class="rrc-more">${parked ? toggle("park", "Your call", p.parked.length) : ""}${toggle("left", "Not worth it", p.left.length)}` +
+				`<div class="rrc-pop rrc-more__pop" id="rrc-more-pop" role="dialog" aria-label="Your call and Not worth it" tabindex="-1"${this.open && (parked || left) ? "" : " hidden"}>` +
+				`${parked ? `<p class="rrc-more__head">Your call</p><ul class="rrc-parklist">${parked}</ul>` : ""}${left ? `<p class="rrc-more__head">Not worth it</p>` : ""}<ul class="rrc-leftfor">${left}</ul></div></div>`;
+			const flash = this.flash ? `<p class="rrc-flash" role="status" data-tone="${this.flash.tone}" title="${esc(this.flash.text)}">${icon("warn", 14)}<span>${esc(this.flash.text)}</span></p>` : "";
 			// Order: Attack Advisor's trigger and radio pop-up, open while orderOpen (so a redraw keeps it as it was).
 			const picker = `<div class="rrc-pick rrc-order"><span class="rrc-vh" id="rrc-order-label">Order</span>` +
 				`<button type="button" class="rrc-trigger rrc-order__trigger" aria-controls="rrc-order-pop" aria-expanded="${this.orderOpen}" aria-labelledby="rrc-order-label rrc-order-value">` +
-				`<span class="rrc-trigger__text"><span class="rrc-trigger__over" aria-hidden="true">Order</span><span class="rrc-trigger__value" id="rrc-order-value">${
-					ORDERS.find(([v]) => v === o)[1]}</span></span>${icon("chevron", 14, "rrc-trigger__chev")}</button>` +
+				`<span class="rrc-order__icon">${icon("sort", 18)}</span><span class="rrc-trigger__text"><span class="rrc-trigger__over" aria-hidden="true">Order</span><span class="rrc-trigger__value" id="rrc-order-value">${
+					ORDERS.find(([v]) => v === o)[2]}</span></span>${icon("chevron", 14, "rrc-trigger__chev")}</button>` +
 				`<div class="rrc-pop" id="rrc-order-pop" role="radiogroup" aria-labelledby="rrc-order-label"${this.orderOpen ? "" : " hidden"}>${ORDERS.map(([v, label]) =>
 					`<label class="rrc-pop__row"><input type="radio" name="rrc-order" value="${v}"${v === o ? " checked" : ""}><span class="rrc-pop__text">` +
 					`<span class="rrc-pop__name">${label}</span></span>${icon("check", 14, "rrc-pop__check")}</label>`).join("")}</div></div>`;
 			// The main button says what its next press does on the page as it is: open the item picker, choose the item, or
-			// the action itself (the only press that costs nerve).
+			// the action itself (the only press that costs nerve); where, beneath.
 			const step = a && stepOf(a), retry = a?.retry ? "Retry: " : "";
 			const verb = !a ? "" : step === "open" ? `${retry}Open items · ${a.item}` : step === "choose" ? `${retry}Choose ${a.item}` : a.verb;
-			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go" data-step="${step}">${icon("flame", 16)}<span class="rrc-go__verb">${esc(verb)}</span>` +
-				`<span class="rrc-go__meta">${esc([t.building, a.sub, step === "press" ? a.nerve + " nerve" : ""].filter(Boolean).join(" · "))}</span></button>` :
-				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled>${icon("timer", 16)}<span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></button>`;
-			const li = (name, html, cls = "") => `<li class="rrc-adv${cls}">${icon(name, 12, "rrc-adv__icon")}${html}</li>`;
-			const notice = (text) => `<li class="rrc-notice">${icon("warn", 12)}<span>${text}</span></li>`;
-			const items = [];
-			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect.
-			// The band says which.
-			if (p.data === "no-list") items.push(nowMs() < listDue ? li("timer", "<span>Waiting for Torn's list…</span>") : notice(`Can't read Torn's list in this browser — reload the page (${listenNote()})`));
-			else if (p.data === "no-targets") items.push(li("info", "<span>No arson targets right now</span>"));
-			else if (p.data !== "ok") {
-				const [what, state] = p.data === "no-recipes" ? ["Recipes", Recipes.state] : ["Prices", Materials.state];
-				items.push(state === "loading" ? li("timer", `<span>Loading ${what.toLowerCase()}…</span>`) : notice(`${what} unavailable — retrying`));
-			}
-			const next = p.queue[1];
-			if (next) items.push(li("check", `<span>Next: ${esc(next.verb)} · ${esc(named(next.subID).building)}</span>`));
-			// Burning fires and targets with nothing to press now: Torn moves them on.
-			const waiting = [...p.burning, ...p.waiting];
-			if (waiting.length) items.push(li("timer", `<span>Waiting on Torn: ${waiting.map((x) => esc(named(x.subID).building)).join(" · ")}</span>`, " rrc-waiting"));
-			p.parked.forEach((x, i) => {
-				const n = named(x.subID), when = x.kind === "dampen" ? "Dampen when you choose" : "Stoke " + (Recipes.byName.get(String(n.scenario).toLowerCase())?.actions.stokeTime || "later");
-				const next = stepOf(x), press = { open: "Open items", choose: "Choose " + x.item }[next] || (x.kind === "dampen" ? "Dampen now" : "Stoke now");
-				items.push(li("flame", `<span>${esc(when)}: ${esc(n.building)} · ${esc(x.item)}${x.sub ? ` (${esc(x.sub)})` : ""}</span>` +
-					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-park" data-i="${i}" data-step="${next}">${esc(press)}</button>`));
-			});
-			if (p.left.length) items.push(li("info", `<span>Left for you: ${p.left.length}</span><button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-toggle" aria-expanded="${this.open}">${this.open ? "Hide" : "Show"}</button>`));
-			// A stuck target's Reset tries its step again.
-			const left = `<ul class="rrc-leftfor"${this.open ? "" : " hidden"}>${p.left.map((x) => {
-				const n = named(x.subID);
-				return `<li><span><b>${esc(n.building)}</b> · ${esc(n.scenario)}: ${esc(x.why)}</span>${x.stuck ?
-					`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-reset" data-sub="${x.subID}" data-name="${esc(n.building)}" aria-label="Reset ${esc(n.building)}">Reset</button>` : ""}</li>`;
-			}).join("")}</ul>`;
-			return `<section class="rrc-bar" aria-label="RR Crimes" data-readouts="some">${BRAND}${readouts}<div class="rrc-controls">${picker}${go}${GEAR}</div>` +
-				`<div class="rrc-band"><div class="rrc-row"><ul class="rrc-advice-list"${items.length ? "" : " hidden"}>${items.join("")}</ul></div>${left}` +
-				`<p class="rrc-last${this.tone ? " rrc-" + this.tone : ""}" role="status">${esc(this.last)}</p></div></section>`;
+			const meta = a ? [t.building, a.sub, step === "press" ? a.nerve + " nerve" : ""].filter(Boolean).join(" · ") : "";
+			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go" data-step="${step}">` +
+				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span><span class="rrc-go__meta">${esc(meta)}</span></span></button>` :
+				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled><span class="rrc-go__text"><span class="rrc-go__verb">Waiting</span>` +
+				`<span class="rrc-go__meta">Nothing to click right now</span></span></button>`;
+			return `<section class="rrc-bar rrc-bar--live" aria-label="RR Crimes" data-readouts="some">${BRAND}<div class="rrc-info">${readouts}${more}</div>${flash}` +
+				`<div class="rrc-controls">${picker}${go}${GEAR}</div></section>`;
 		},
 		// The gear's sheet (OC Autopilot's settings panel): one titled section per subject, each with a line on what it does,
 		// then the version. Opening it again only puts the cursor back in the key field.
@@ -2266,6 +2322,15 @@
 			this.drawNow();
 			q(this.box, open ? ".rrc-order input:checked" : ".rrc-order__trigger")?.focus();
 		},
+		// The Your call / Not worth it pop-over opens on its first button (else on itself), so a keyboard user is in it, and
+		// closes back to the readout that opened it.
+		setMoreOpen(open) {
+			const was = this.open;
+			this.open = open;
+			this.drawNow();
+			const pop = q(this.box, ".rrc-more__pop");
+			(open ? pop && (q(pop, "button:not(:disabled)") || pop) : q(this.box, `.rrc-toggle--${was}:not(:disabled)`) || q(this.box, ".rrc-toggle--left"))?.focus();
+		},
 		// From the sheet (inSheet) the focus stays on the choice.
 		pickOrder(value, inSheet = false) {
 			storeSet(ORDER_STORAGE, value);
@@ -2288,11 +2353,13 @@
 		press(b, key = false) {
 			const a = this.actionOf(b), shown = b.dataset.step; // as drawn when pressed
 			if (!a) return;
-			// Left for you and the Order menu close first: the bar shrinks before the runner brings the row into view under it.
-			if (this.open || this.orderOpen) { Object.assign(this, { open: false, orderOpen: false }); this.drawNow(); }
+			// The Order menu closes first, and the main button's press closes the Your call / Not worth it pop-over (it hangs over
+			// Torn's list); a parked step's press keeps it open for that step's next press.
+			const go = b.matches(".rrc-go");
+			if (this.orderOpen || (go && this.open)) { Object.assign(this, { orderOpen: false, open: go ? false : this.open }); this.drawNow(); }
 			// Pressed with a key, "Open items" lets Torn focus its first item once its picker is drawn, where the member's next
 			// key would choose it: the focus comes back to this button after Torn has moved it.
-			const back = key && "#rrc-bar " + (b.matches(".rrc-go") ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
+			const back = key && "#rrc-bar " + (go ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
 			void Runner.click(a, shown).then((r) => back && r === "opened" &&
 				waitFor(() => document.activeElement?.closest?.(sel("itemSelector")), 1500).then(() => q(document, back)?.focus()));
 		},
@@ -2336,7 +2403,7 @@
 					this.say("Copy failed — select and copy the log below", "warn");
 				});
 			} else if (b.matches(".rrc-save")) void this.save();
-			else if (b.matches(".rrc-toggle")) { this.open = !this.open; this.drawNow(); }
+			else if (b.matches(".rrc-toggle")) { const kind = b.matches(".rrc-toggle--park") ? "park" : "left"; this.setMoreOpen(this.open === kind ? false : kind); }
 			else if (b.matches(".rrc-gear")) this.openSettings();
 			else if (b.matches(".rrc-close")) this.closeSettings();
 		},
@@ -2364,16 +2431,24 @@
 				if (r.type === "attributes") return true;
 				if (nodes.length && nodes.every((n) => n.classList?.contains("rrc"))) return false;
 				const textOnly = r.type === "characterData" || nodes.every((n) => n.nodeType === 3);
-				return !textOnly || !e.closest(".virtual-item")?.querySelector(".rrc-border") || !!e.closest(sel("titleAndScenario"));
+				return !textOnly || !e.closest(".virtual-item")?.querySelector(".rrc-pill") || !!e.closest(sel("titleAndScenario"));
 			};
 			new MutationObserver((records) => {
 				if (records.some(counts)) Panel.refresh();
 			}).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "aria-expanded"] });
 			Ledger.listen();
-			// The Order menu closes on a click outside it (a click inside may have redrawn the bar: its old menu is still an
-			// ancestor), and on Escape, back to its trigger.
-			document.addEventListener("click", (e) => { if (Panel.orderOpen && !e.target.closest?.(".rrc-order")) { Panel.orderOpen = false; Panel.refresh(); } });
-			document.addEventListener("keydown", (e) => { if (Panel.orderOpen && e.key === "Escape") Panel.setOrderOpen(false); });
+			// The Order menu and the Your call / Not worth it pop-over close on a click outside them (a click inside may have
+			// redrawn the bar: its old menu is still an ancestor), and on Escape, back to their trigger. The pop-over stays
+			// open through a parked step's own clicks on Torn's page (not the member's), for that step's next press.
+			document.addEventListener("click", (e) => {
+				if (Panel.orderOpen && !e.target.closest?.(".rrc-order")) { Panel.orderOpen = false; Panel.refresh(); }
+				if (Panel.open && e.isTrusted && !e.target.closest?.(".rrc-more")) { Panel.open = false; Panel.refresh(); }
+			});
+			document.addEventListener("keydown", (e) => {
+				if (e.key !== "Escape") return;
+				if (Panel.orderOpen) Panel.setOrderOpen(false);
+				else if (Panel.open) Panel.setMoreOpen(false);
+			});
 			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
 			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.drawNow(); }));
 			addEventListener("resize", () => Panel.refresh(), { passive: true }); // Torn's row pictures change size with the page
