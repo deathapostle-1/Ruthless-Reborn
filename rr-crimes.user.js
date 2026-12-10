@@ -1947,6 +1947,21 @@
 	`;
 	// RR Crimes' own parts, on the same tokens: the sticky host, the one-line bar (readouts, the three lists and their
 	// pop-overs), the Order menu (Crest's trigger and radio pop-up), the main button with its flash, and the gear's sheet.
+	// A finger's sizes (a phone's layout, or a touch screen): every control in the bar is 40 px tall or more, and several
+	// lists, too tall for one line as rows, sit side by side on a line of their own (the layouts place it).
+	const TOUCH_CSS = `
+		.rrc .rrc-toggle { min-height: 40px; }
+		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) li { min-height: 40px; }
+		.rrc .rrc-more__pop .rrc-mini { height: 40px; }
+		.rrc .rrc-bar--live :is(.rrc-order__trigger, .rrc-gear) { min-width: 40px; height: 40px; }
+		.rrc .rrc-bar--live .rrc-pop__row { min-height: 44px; }
+		.rrc .rrc-bar--lists .rrc-info { display: contents; }
+		.rrc .rrc-bar--lists :is(.rrc-readouts, .rrc-state) { grid-area: info; align-self: stretch; border-left: 1px solid var(--rrc-line); }
+		.rrc .rrc-bar--lists .rrc-info .rrc-more { grid-area: lists; flex-direction: row; margin: 0 -8px; border-left: 0; border-top: 1px solid var(--rrc-line); }
+		.rrc .rrc-bar--lists .rrc-more--rows .rrc-toggle { flex-direction: column; align-items: flex-start; justify-content: center; gap: 0; min-height: 44px; }
+		.rrc .rrc-bar--lists .rrc-more--rows .rrc-toggle + .rrc-toggle { border-top: 0; border-left: 1px solid var(--rrc-line); }
+		.rrc .rrc-bar--lists .rrc-more--rows .rrc-value { font-size: 13px; }
+	`;
 	const BAR_CSS = `
 		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
 		/* Signed in, one line as wide as Torn's list (784 px on a desktop): the brand, the readouts, then Order, the main button
@@ -2010,22 +2025,29 @@
 		.rrc .rrc-go .rrc-flash .rrc-icon { display: inline; margin-right: 3px; vertical-align: -2px; }
 		.rrc .rrc-go[data-tone] { box-shadow: inset 0 0 0 2px var(--rrc-close); }
 		.rrc .rrc-go[data-tone="bad"] { box-shadow: inset 0 0 0 2px var(--rrc-below); }
-		/* Narrow (a phone, TornPDA): two lines, the skull, readouts, Order (as its icon: its menu shows the choice) and the
-		   gear, then the main button the bar's full width. */
+		/* A touch screen at any width: a finger's sizes (TOUCH_CSS), and several lists on a line of their own under the first. */
+		@media (pointer: coarse) {
+			${TOUCH_CSS}
+			.rrc .rrc-bar--live.rrc-bar--lists { grid-template-areas: "brand info controls" "lists lists lists"; grid-template-rows: 52px auto; }
+		}
+		/* Narrow (a phone, TornPDA): the skull, readouts, Not worth it, Order (as its icon: its menu shows the choice) and the
+		   gear, then the main button the bar's full width; with several lists, their line goes under the button, which keeps
+		   its place. A finger's sizes throughout. */
 		@container rrc (max-width: 719px) {
-			.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-areas: "brand info order gear" "go go go go"; grid-template-rows: 48px auto; column-gap: 6px; padding: 0 8px; }
+			${TOUCH_CSS}
+			.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto auto auto; grid-template-areas: "brand info lists order gear" "go go go go go"; grid-template-rows: 48px auto; column-gap: 4px; padding: 0 8px; }
+			.rrc .rrc-bar--live.rrc-bar--lists { grid-template-areas: "brand info info order gear" "go go go go go" "lists lists lists lists lists"; grid-template-rows: 48px auto auto; }
+			.rrc .rrc-bar--live .rrc-info { display: contents; }
+			.rrc .rrc-bar--live :is(.rrc-readouts, .rrc-state) { grid-area: info; align-self: stretch; min-width: 0; border-left: 1px solid var(--rrc-line); }
+			.rrc .rrc-bar--live .rrc-info .rrc-more { grid-area: lists; align-self: stretch; position: static; }
 			.rrc .rrc-bar--live .rrc-controls { display: contents; }
 			.rrc .rrc-bar--live .rrc-order { grid-area: order; position: static; }
 			.rrc .rrc-bar--live .rrc-gear { grid-area: gear; }
 			.rrc .rrc-bar--live .rrc-go { grid-area: go; width: auto; margin-bottom: 8px; }
-			.rrc .rrc-bar--live .rrc-info { border-right: 0; }
 			.rrc .rrc-info .rrc-cell { padding: 0 6px; }
 			.rrc .rrc-info .rrc-target { display: none; }
-			.rrc .rrc-bar--lists .rrc-ready { display: none; } /* room for the lists' rows: the button shows what is ready */
-			.rrc .rrc-bar--live .rrc-gear { width: 40px; }
-			.rrc .rrc-info .rrc-more { position: static; }
 			.rrc .rrc-bar--live .rrc-pop { top: calc(100% - 4px); left: 0; right: 0; width: auto; min-width: 0; max-width: none; }
-			.rrc .rrc-order__trigger { width: 36px; padding: 0; justify-content: center; }
+			.rrc .rrc-order__trigger { width: 40px; padding: 0; justify-content: center; }
 			.rrc .rrc-order__trigger :is(.rrc-trigger__text, .rrc-trigger__chev) { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 			.rrc .rrc-order__icon { display: flex; color: var(--rrc-muted); }
 		}
