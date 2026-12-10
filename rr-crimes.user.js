@@ -1001,7 +1001,7 @@
 	// planNow's notes alike).
 	const sig = (a) => `${a.kind}:${a.itemID}:${ActionLog.get(a.subID).length}`;
 	// The plan for now, from Torn's data: empty until Torn's first list, and while Torn's latest list has no targets. A
-	// stuck target is in Not worth it instead, until Torn's data plans something else for it. A target whose commit Torn
+	// stuck target is in Finish by hand instead, until Torn's data plans something else for it. A target whose commit Torn
 	// has not answered waits for that answer, pressed no more, whichever page or tab made the press (a reload mid-step, or
 	// another tab's press: its reply is logged by whichever tab gets it). Only a minute after the press with no reply does
 	// the answer count as lost, and the target is left to the member for good (Dismiss and Collect still work on it).
@@ -2025,21 +2025,35 @@
 		.rrc .rrc-go .rrc-flash .rrc-icon { display: inline; margin-right: 3px; vertical-align: -2px; }
 		.rrc .rrc-go[data-tone] { box-shadow: inset 0 0 0 2px var(--rrc-close); }
 		.rrc .rrc-go[data-tone="bad"] { box-shadow: inset 0 0 0 2px var(--rrc-below); }
+		.rrc .rrc-go[data-tone] .rrc-go__meta:not(.rrc-flash) { display: none; }
+		.rrc .rrc-flashline { display: none; } /* the phone's own line for it */
 		/* A touch screen at any width: a finger's sizes (TOUCH_CSS), and several lists on a line of their own under the first. */
 		@media (pointer: coarse) {
 			${TOUCH_CSS}
 			.rrc .rrc-bar--live.rrc-bar--lists { grid-template-areas: "brand info controls" "lists lists lists"; grid-template-rows: 52px auto; }
 		}
-		/* Narrow (a phone, TornPDA): the skull, readouts, Not worth it, Order (as its icon: its menu shows the choice) and the
-		   gear, then the main button the bar's full width; with several lists, their line goes under the button, which keeps
-		   its place. A finger's sizes throughout. */
+		/* Narrow (a phone, TornPDA): the skull, readouts, Order (as its icon: its menu shows the choice) and the gear, then the
+		   main button the bar's full width, in a place of its own. Under the button, lines of their own as needed: a press's
+		   problem (the button keeps naming where: there is no Target readout here), a lasting problem, whole, and the lists
+		   side by side (not while only an empty Not worth it would show). A finger's sizes throughout. */
 		@container rrc (max-width: 719px) {
 			${TOUCH_CSS}
-			.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto auto auto; grid-template-areas: "brand info lists order gear" "go go go go go"; grid-template-rows: 48px auto; column-gap: 4px; padding: 0 8px; }
-			.rrc .rrc-bar--live.rrc-bar--lists { grid-template-areas: "brand info info order gear" "go go go go go" "lists lists lists lists lists"; grid-template-rows: 48px auto auto; }
+			.rrc .rrc-bar--live, .rrc .rrc-bar--live.rrc-bar--lists { grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-rows: 48px auto auto auto auto; column-gap: 6px; padding: 0 8px;
+				grid-template-areas: "brand info order gear" "go go go go" "flash flash flash flash" "state state state state" "rows rows rows rows"; }
 			.rrc .rrc-bar--live .rrc-info { display: contents; }
-			.rrc .rrc-bar--live :is(.rrc-readouts, .rrc-state) { grid-area: info; align-self: stretch; min-width: 0; border-left: 1px solid var(--rrc-line); }
-			.rrc .rrc-bar--live .rrc-info .rrc-more { grid-area: lists; align-self: stretch; position: static; }
+			.rrc .rrc-bar--live .rrc-readouts { grid-area: info; align-self: stretch; min-width: 0; border-left: 1px solid var(--rrc-line); }
+			.rrc .rrc-bar--live .rrc-info .rrc-more { grid-area: rows; flex-direction: row; align-self: stretch; position: static; margin: 0 -8px; border-left: 0; border-top: 1px solid var(--rrc-line); }
+			.rrc .rrc-bar--live .rrc-more--empty { display: none; }
+			.rrc .rrc-bar--live .rrc-more .rrc-toggle { min-height: 44px; }
+			.rrc .rrc-bar--live .rrc-state { grid-area: state; margin: 0 -8px; padding: 8px 10px; border-left: 0; border-top: 1px solid var(--rrc-line); }
+			.rrc .rrc-bar--live .rrc-state > span { display: block; overflow: visible; -webkit-line-clamp: unset; }
+			.rrc .rrc-flashline { grid-area: flash; display: flex; align-items: center; gap: 6px; margin: 0 -8px; padding: 8px 10px; border-top: 1px solid var(--rrc-line); background: var(--rrc-surface);
+				background: color-mix(in srgb, var(--rrc-close) 12%, var(--rrc-surface)); font-size: 12px; font-weight: 700; line-height: 1.3; color: var(--rrc-text); }
+			.rrc .rrc-flashline[data-tone="bad"] { background: color-mix(in srgb, var(--rrc-below) 12%, var(--rrc-surface)); }
+			.rrc .rrc-flashline .rrc-icon { flex: none; color: var(--rrc-close); }
+			.rrc .rrc-flashline[data-tone="bad"] .rrc-icon { color: var(--rrc-below); }
+			.rrc .rrc-go .rrc-flash { display: none; }
+			.rrc .rrc-go[data-tone] .rrc-go__meta:not(.rrc-flash) { display: block; }
 			.rrc .rrc-bar--live .rrc-controls { display: contents; }
 			.rrc .rrc-bar--live .rrc-order { grid-area: order; position: static; }
 			.rrc .rrc-bar--live .rrc-gear { grid-area: gear; }
@@ -2284,7 +2298,7 @@
 			};
 			const LISTS = [["park", "Your call", "rrc-parklist"], ["hand", "Finish by hand", "rrc-handlist"], ["left", "Not worth it", "rrc-leftfor"]];
 			const shown = LISTS.filter(([k]) => k === "left" || L[k].length);
-			const more = `<div class="rrc-cell rrc-more${shown.length > 1 ? " rrc-more--rows" : ""}">${shown.map(([k, label]) =>
+			const more = `<div class="rrc-cell rrc-more${shown.length > 1 ? " rrc-more--rows" : ""}${shown.some(([k]) => L[k].length) ? "" : " rrc-more--empty"}">${shown.map(([k, label]) =>
 				`<button type="button" class="rrc-toggle rrc-toggle--${k}" aria-controls="rrc-pop-${k}" aria-expanded="${this.open === k}"${L[k].length ? "" : " disabled"}>` +
 				`<span class="rrc-label">${label}</span><span class="rrc-value"><b>${L[k].length}</b></span></button>`).join("")}${LISTS.map(([k, label, cls]) =>
 				`<div class="rrc-pop rrc-more__pop" id="rrc-pop-${k}" role="dialog" aria-label="${label}" tabindex="-1"${this.open === k ? "" : " hidden"}>` +
@@ -2302,15 +2316,17 @@
 			const step = a && stepOf(a), retry = a?.retry ? "Retry: " : "";
 			const verb = !a ? "" : step === "open" ? `${retry}Open items · ${a.item}` : step === "choose" ? `${retry}Choose ${a.item}` : a.verb;
 			const meta = a ? [t.building, a.sub, step === "press" ? a.nerve + " nerve" : ""].filter(Boolean).join(" · ") : "";
-			// A press's problem takes the second line for a while (the first still says what the next press does); a label too
-			// long for the button's fixed width is whole on hover.
+			// A press's problem shows a while: on a desktop in the button's second line (the first still says what the next press
+			// does; the Target readout names where), on a phone on a line of its own in the bar, the button keeping where (its
+			// Target readout is hidden there). A label too long for the button's fixed width is whole on hover.
 			const f = this.flash, tone = f ? ` data-tone="${f.tone}"` : "";
-			const sub = (text) => f ? `<span class="rrc-go__meta rrc-flash" data-tone="${f.tone}">${icon("warn", 12)}${esc(f.text)}</span>` : `<span class="rrc-go__meta">${esc(text)}</span>`;
+			const sub = (text) => `<span class="rrc-go__meta">${esc(text)}</span>` + (f ? `<span class="rrc-go__meta rrc-flash" data-tone="${f.tone}">${icon("warn", 12)}${esc(f.text)}</span>` : "");
 			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go" data-step="${step}" title="${esc([verb, meta].filter(Boolean).join(" · "))}"${tone}>` +
 				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span>${sub(meta)}</span></button>` :
 				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled${tone}><span class="rrc-go__text"><span class="rrc-go__verb">Waiting</span>${sub("Nothing to click right now")}</span></button>`;
 			return `<section class="rrc-bar rrc-bar--live${shown.length > 1 ? " rrc-bar--lists" : ""}" aria-label="RR Crimes" data-readouts="some">${BRAND}<div class="rrc-info">${readouts}${more}</div>` +
-				`<div class="rrc-controls">${picker}${go}${GEAR}</div><p class="rrc-vh" role="status">${f ? esc(f.text) : ""}</p></section>`;
+				`<div class="rrc-controls">${picker}${go}${GEAR}</div>${f ? `<p class="rrc-flashline" data-tone="${f.tone}" aria-hidden="true">${icon("warn", 14)}<span>${esc(f.text)}</span></p>` : ""}` +
+				`<p class="rrc-vh" role="status">${f ? esc(f.text) : ""}</p></section>`;
 		},
 		// The gear's sheet (OC Autopilot's settings panel): one titled section per subject, each with a line on what it does,
 		// then the version. Opening it again only puts the cursor back in the key field.
