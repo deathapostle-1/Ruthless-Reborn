@@ -1359,7 +1359,7 @@
 	});
 	TornData.on("gone", (subID) => { stuck.delete(subID); misses.delete(subID); late.delete(subID); });
 
-	// What each result says (in the sheet; a warn or bad one also in the main button's second line a while), and its colour.
+	// What each result says (in the sheet; a warn or bad one also in the bar's band a while), and its colour.
 	const SAID = {
 		opened: ["ok", (a, i) => `Opened items · ${i.building}`],
 		chosen: ["ok", (a, i) => `Chose ${a.item} · ${i.building}`],
@@ -1386,8 +1386,8 @@
 
 	const Runner = {
 		// opened: { subID, sig }, the action (target and log state) whose picker the last press opened, while no other press
-		// came since.
-		busy: false, subID: null, wait: null, opened: null,
+		// came since; shut: { list, sig }, the item list the last press closed for that action, likewise.
+		busy: false, subID: null, wait: null, opened: null, shut: null,
 		// One member press in, at most one click on Torn's page out (and so at most one game action), and only on exactly
 		// the target and crime action the panel promised (the main button names that action, so a press makes whichever of
 		// its clicks the page needs now: open the items, choose, or Torn's button). shown: a parked step's button names its
@@ -1414,6 +1414,7 @@
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
 			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : null;
+			if (result !== "closed") this.shut = null;
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
@@ -1472,12 +1473,19 @@
 			// Another row's item list is open (Torn keeps each row's list open until a pick or a click outside it, and RR keeps
 			// its presses' mouse-ups from Torn): a parked step's button, the member's own click, or a target that left the queue
 			// can leave one, and with two open nothing could be chosen. This press's one click is that list's own close button
-			// (Torn's "Close item selector", for screen readers), the first open list in the page; the next press goes on. No
-			// miss: the page is as Torn left it.
+			// (Torn's "Close item selector", for screen readers); the next press goes on. No miss: the page is as Torn left it.
+			// Opening, the first list in the page. Choosing, the newest: the button opens a list only with none open, so the
+			// target's own is the older one, and Torn draws each list after those already open.
 			if (step === "open" ? openSlots() > 0 : step === "choose" && openSlots() > 1) {
+				const closeOf = (list) => qa(list, "button").find((b) => text(b) === "Close item selector");
 				// (Torn can draw a list a moment after its slot opens.)
-				const close = await waitFor(() => qa(document, `${sel("itemSelector")} button`).find((b) => text(b) === "Close item selector"), 1500);
+				const list = await waitFor(() => { const all = qa(document, sel("itemSelector")).filter(closeOf); return step === "choose" ? all[all.length - 1] : all[0]; }, 1500);
+				const close = list && closeOf(list);
 				if (!close?.isConnected) return mismatch("another target's items");
+				// The list this action's last press closed is still open: its close does nothing (Torn's markup changed, say).
+				// Counted as a miss, so the target is left to the member rather than closing it for ever.
+				if (this.shut?.list === list && this.shut.sig === planned) miss("closed", "An item list won't close — close it by hand");
+				this.shut = { list, sig: planned };
 				close.click(); // closes Torn's item list: this press's one click, not a game action
 				return "closed";
 			}
@@ -1649,9 +1657,9 @@
 	const MATERIAL_STATS = [
 		["intensity", "INT", "Intensity", true, "How fiercely the fire burns in the main area. Drives the destruction rate, but pushes dispatch speed and crit-failure risk up when stoking or dampening a hot fire."],
 		["momentum", "MOM", "Momentum", true, "Unburned fuel pooling on the property. Feeds future intensity gain, but stoking while momentum is already high risks a severe accident."],
-		["suspicion", "SUS", "Suspicion", false, "How obvious this arson material is. Most accelerants raise it, only Methane actively lowers it. Matters most for Insurance Claim and Accidental Cause jobs."],
-		["ignitionRisk", "IGN", "Ignition Risk", false, "Likelihood of a critical failure when this material is used to start the fire."],
-		["stokingRisk", "STK", "Stoking Risk", false, "Likelihood of a critical failure or accident when this material is used to stoke an already-burning fire."],
+		["suspicion", "SUS", "Suspicion", false, "How obvious this arson material is. Most accelerants raise it, only Methane actively lowers it. Matters most for insurance claim and accidental cause jobs."],
+		["ignitionRisk", "IGN", "Ignition risk", false, "Likelihood of a critical failure when this material is used to start the fire."],
+		["stokingRisk", "STK", "Stoking risk", false, "Likelihood of a critical failure or accident when this material is used to stoke an already-burning fire."],
 	];
 	const BAND_COLOR = { negative: "#f66", low: "#fa0", good: "#3c9", excellent: "#c9f", unknown: "#666" };
 	const PILL = { negative: "-", low: "$", good: "$$", excellent: "$$$", unknown: "?" };
@@ -1888,9 +1896,11 @@
 	// ---- panel ----
 	let booted = false; // set by Boot; until then (and in the node suite) the bar stays out of the page
 	const CREST_FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&display=swap";
-	// [setting, its name in the menus, its short name on the bar's one line].
-	const ORDERS = [["stage", "Collect first", "Collect first"], ["profit", "Most profit first", "Most profit"], ["list", "Top to bottom", "Top down"]];
-	const FLASH_MS = 4000; // a press's problem shows in the main button's second line this long
+	// [setting, its name in the settings sheet].
+	const ORDERS = [["stage", "Collect first"], ["profit", "Most profit first"], ["list", "Top to bottom"]];
+	// The bar's Goal menu: [setting, its name, what it does].
+	const GOALS = [["profit", "Profit", "Most profit per nerve, from Min PPN"], ["merits", "Merits", "Unique outcomes, Arsonal, least nerve"]];
+	const FLASH_MS = 4000; // a press's problem shows in the band this long
 	const STRAY_MS = 1000; // a press landing where the main button was is the bar's this long after it moved or was pressed
 	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
 	// The goal (Profit until set) and Min PPN (profit per nerve to start a job in Profit: $5,000 until set to a number of 0 or more).
@@ -1912,6 +1922,9 @@
 		pin: '<path d="M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z"/><circle cx="12" cy="10" r="2"/>',
 		siren: '<path d="M7 18v-6a5 5 0 0 1 10 0v6"/><path d="M5 18h14v3H5z"/><path d="M12 2v2M4 6l1.5 1.5M20 6l-1.5 1.5"/>',
 		sort: '<path d="M4 6h16M7 12h10M10 18h4"/>',
+		goal: '<path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/>',
+		star: '<path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 16.8l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z"/>',
+		fire: '<path d="M12 21c-3.9 0-6.5-2.7-6.5-6.2 0-4 3.4-6.1 4-10.3 2.5 1.6 4.3 4 4.4 6.6.9-.7 1.4-1.8 1.5-3 1.9 1.8 3.1 4.2 3.1 6.7 0 3.5-2.6 6.2-6.5 6.2z"/>',
 	};
 	const icon = (name, size = 14, cls = "") => `<svg class="rrc-icon${cls ? " " + cls : ""}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
 	const skull = (size) => `<img class="rrc-skull" src="${SKULL}" width="${size}" height="${size}" alt="" draggable="false">`;
@@ -2174,77 +2187,74 @@
 		.rrc .rrc-keyuse__text { font-size: 11px; line-height: 1.45; color: var(--rrc-muted); }
 		@media (prefers-reduced-motion: reduce) { .rrc *, .rrc *::before, .rrc *::after { transition: none !important; } }
 	`;
-	// RR Crimes' own parts, on the same tokens: the sticky host, the one-line bar (readouts, the three lists and their
-	// pop-overs), the Order menu (Crest's trigger and radio pop-up), the main button with its flash, and the gear's sheet.
-	// A finger's sizes (a phone's layout, or a touch screen): every control in the bar is 40 px tall or more, and several
-	// lists, too tall for one line as rows, sit side by side on a line of their own (the layouts place it).
+	// RR Crimes' own parts, on the same tokens: the sticky host, the one-line bar (brand, status pill, the Goal menu in Crest's
+	// trigger and radio pop-up, the main button, the gear), the band under it (the three lists and their pop-overs, advice,
+	// problems), and the gear's sheet. A finger's sizes (a phone's layout, or a touch screen): every control in the bar is 40
+	// px tall or more.
 	const TOUCH_CSS = `
-		.rrc .rrc-toggle { min-height: 40px; }
+		.rrc .rrc-toggle, .rrc .rrc-bar--live .rrc-row { min-height: 40px; }
 		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) li { min-height: 40px; }
 		.rrc .rrc-more__pop .rrc-mini { height: 40px; }
-		.rrc .rrc-bar--live :is(.rrc-order__trigger, .rrc-gear) { min-width: 40px; height: 40px; }
+		.rrc .rrc-bar--live :is(.rrc-goal__trigger, .rrc-gear) { min-width: 40px; height: 40px; }
 		.rrc .rrc-bar--live .rrc-pop__row { min-height: 44px; }
-		.rrc .rrc-bar--lists .rrc-info { display: contents; }
-		.rrc .rrc-bar--lists :is(.rrc-readouts, .rrc-state) { grid-area: info; align-self: stretch; border-left: 1px solid var(--rrc-line); }
-		.rrc .rrc-bar--lists .rrc-info .rrc-more { grid-area: lists; flex-direction: row; margin: 0 -8px; border-left: 0; border-top: 1px solid var(--rrc-line); }
-		.rrc .rrc-bar--lists .rrc-more--rows .rrc-toggle { flex-direction: column; align-items: flex-start; justify-content: center; gap: 0; min-height: 44px; }
-		.rrc .rrc-bar--lists .rrc-more--rows .rrc-toggle + .rrc-toggle { border-top: 0; border-left: 1px solid var(--rrc-line); }
-		.rrc .rrc-bar--lists .rrc-more--rows .rrc-value { font-size: 13px; }
 	`;
 	const BAR_CSS = `
 		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
-		/* Signed in, one line as wide as Torn's list (784 px on a desktop): the brand, the readouts, then Order, the main button
-		   and the gear. Nothing under it: a lasting problem takes the readouts' place; a press's own shows in the button a while. */
-		.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand info controls"; grid-template-rows: 52px; column-gap: 10px; padding: 0 8px; }
-		.rrc .rrc-info { grid-area: info; align-self: stretch; display: flex; min-width: 0; border-left: 1px solid var(--rrc-line); border-right: 1px solid var(--rrc-line); }
-		.rrc .rrc-info .rrc-readouts { flex: 0 1 auto; min-width: 0; border-right: 0; }
-		.rrc .rrc-info .rrc-cell { flex: none; padding: 0 7px; }
-		.rrc .rrc-info .rrc-readouts > .rrc-cell:first-child { border-left: 0; }
-		/* Torn's 784 px leaves room for the skull alone; the name stays for screen readers (as on a phone). */
-		@container rrc (max-width: 959px) { .rrc .rrc-bar--live .rrc-title { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }
-		.rrc .rrc-info .rrc-value { font-size: 13px; }
-		/* A long target name is cut short (its full name and scenario on hover), never pushing the button. */
-		.rrc .rrc-info .rrc-target { flex: 0 1 auto; min-width: 40px; max-width: 170px; }
-		.rrc .rrc-target .rrc-value { display: block; min-width: 0; }
-		.rrc .rrc-target .rrc-value b { display: block; overflow: hidden; text-overflow: ellipsis; }
-		/* A lasting problem, or what the bar waits for, in the readouts' place. */
-		.rrc .rrc-state { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; padding: 0 10px; font-size: 11.5px; font-weight: 600; line-height: 1.25; color: var(--rrc-muted); }
-		.rrc .rrc-state[data-tone="warn"] { color: var(--rrc-close); }
-		.rrc .rrc-state .rrc-icon { flex: none; }
-		.rrc .rrc-state > span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+		/* Signed in, one line as wide as Torn's list (784 px on a desktop): the brand, the status pill, then the Goal menu, the
+		   main button and the gear. Under it the band, only while it has something to show. */
+		.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand status controls" "band band band"; grid-template-rows: 52px auto; column-gap: 12px; padding: 0 8px; }
+		/* The status pill (Attack Advisor's): where things stand in a few words, cut short (whole on hover) before it could push anything. */
+		.rrc .rrc-bar > .rrc-status { grid-area: status; justify-self: start; align-self: center; min-width: 0; max-width: 100%; overflow: hidden; }
+		.rrc .rrc-status .rrc-icon { flex: none; }
+		.rrc .rrc-status > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+		.rrc .rrc-status[data-tone="warn"] { border-color: color-mix(in srgb, var(--rrc-close) 60%, transparent); color: var(--rrc-close); }
+		.rrc .rrc-status[data-tone="wait"] { border-color: var(--rrc-line); color: var(--rrc-muted); }
+		/* The band (Attack Advisor's advice band): a lasting problem, a press's problem, the lists, then the advice, wrapping. */
+		.rrc .rrc-bar--live .rrc-band { min-height: 0; margin: 0 -8px; padding: 6px 8px; }
+		/* A line of the band is as tall as a list pill whatever it holds, so the band keeps its height as its words change (when
+		   it grows, Chrome keeps Torn's rows still under the pinned bar rather than moving them). */
+		.rrc .rrc-bar--live .rrc-row { gap: 6px 12px; min-height: 26px; }
+		.rrc :is(.rrc-state, .rrc-flash) { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: 12px; font-weight: 700; line-height: 1.3; color: var(--rrc-text); }
+		.rrc :is(.rrc-state, .rrc-flash) .rrc-icon { flex: none; color: var(--rrc-muted); }
+		.rrc .rrc-state[data-tone="warn"] .rrc-icon, .rrc .rrc-flash .rrc-icon { color: var(--rrc-close); }
 		.rrc .rrc-state__why { font-weight: 800; }
-		/* Your call, Finish by hand and Not worth it: readouts that each open their own list. Alone, Not worth it is a readout
-		   like the others; with others, each is one compact row, so the line still fits. */
-		.rrc .rrc-info .rrc-more { position: relative; flex: none; justify-content: stretch; margin-left: auto; padding: 0; }
-		.rrc .rrc-toggle { flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; min-width: 0; margin: 0; padding: 0 7px; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; text-align: left; appearance: none; }
-		.rrc .rrc-more--rows .rrc-toggle { flex-direction: row; align-items: center; justify-content: space-between; gap: 10px; }
-		.rrc .rrc-more--rows .rrc-toggle + .rrc-toggle { border-top: 1px solid var(--rrc-line); }
-		.rrc .rrc-more--rows .rrc-label { line-height: 1.2; }
-		.rrc .rrc-more--rows .rrc-value { font-size: 12px; line-height: 1.2; }
-		.rrc .rrc-toggle:hover:not(:disabled) { background: var(--rrc-surface-2); }
-		.rrc .rrc-toggle[aria-expanded="true"] { background: var(--rrc-surface-2); box-shadow: inset 0 -2px 0 var(--rrc-accent); }
-		.rrc .rrc-toggle:focus-visible { outline-offset: -2px; }
-		.rrc .rrc-toggle:disabled .rrc-value { color: var(--rrc-muted); }
+		.rrc .rrc-flash { padding: 3px 8px; border: 1px solid var(--rrc-close); border-radius: 3px; background: color-mix(in srgb, var(--rrc-close) 14%, var(--rrc-sunken)); }
+		.rrc .rrc-flash[data-tone="bad"] { border-color: var(--rrc-below); background: color-mix(in srgb, var(--rrc-below) 14%, var(--rrc-sunken)); }
+		.rrc .rrc-flash[data-tone="bad"] .rrc-icon { color: var(--rrc-below); }
+		/* Your call, Finish by hand and Not worth it: small pills, each opening its own list (only while it holds something). */
+		.rrc .rrc-more { position: relative; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+		.rrc .rrc-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; margin: 0; padding: 0 8px; border: 1px solid var(--rrc-line); border-radius: 3px; background: var(--rrc-surface); color: inherit; font: inherit; text-align: left; appearance: none; }
+		.rrc .rrc-toggle .rrc-value { font-size: 12px; line-height: 1.2; }
+		.rrc .rrc-toggle:hover { border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); }
+		.rrc .rrc-toggle[aria-expanded="true"] { border-color: var(--rrc-accent); background: var(--rrc-surface-2); }
+		.rrc .rrc-toggle--park { border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); }
 		.rrc .rrc-toggle--park .rrc-value { color: var(--rrc-accent-fg); }
+		.rrc .rrc-toggle--hand { border-color: color-mix(in srgb, var(--rrc-close) 55%, transparent); }
 		.rrc .rrc-toggle--hand :is(.rrc-label, .rrc-value) { color: var(--rrc-close); }
-		.rrc .rrc-more__pop { left: auto; right: 0; gap: 6px; min-width: 260px; max-width: min(380px, calc(100cqw - 16px)); max-height: 60vh; overflow-y: auto; padding: 8px 10px; }
+		.rrc .rrc-more__pop { gap: 6px; min-width: 260px; max-width: min(380px, calc(100cqw - 16px)); max-height: 60vh; overflow-y: auto; padding: 8px 10px; }
 		.rrc .rrc-more__pop:focus:not(:focus-visible) { outline: none; } /* opened by mouse: no ring; by keyboard, Crest's ring */
 		.rrc .rrc-more__head { font-size: 11px; font-weight: 700; letter-spacing: .02em; color: var(--rrc-accent-fg); }
-		.rrc .rrc-more__head:not(:first-child) { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--rrc-line); }
 		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) { display: grid; gap: 4px; font-size: 12px; line-height: 1.35; color: var(--rrc-muted); }
 		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; }
 		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) b { font-weight: 700; color: var(--rrc-text); }
 		.rrc #rrc-pop-hand .rrc-more__head { color: var(--rrc-close); }
 		.rrc .rrc-mini { height: 26px; padding: 0 8px; font-size: 11px; }
 		.rrc .rrc-btn--ghost:disabled { opacity: .5; }
+		/* Advice: fire advice for the member's own steps ("Stoke now" and "Dampen now" as alerts), the Merits notes, nerve. */
+		.rrc .rrc-bar--live .rrc-advice-list { flex: 0 1 auto; gap: 4px 12px; }
+		.rrc .rrc-adv[data-level="merit"] { --rrc-level: var(--rrc-accent-fg); }
+		.rrc .rrc-adv[data-level="alert"] { --rrc-level: var(--rrc-below); padding: 2px 8px; border: 1px solid var(--rrc-below); border-radius: 3px; background: color-mix(in srgb, var(--rrc-below) 18%, var(--rrc-sunken)); font-weight: 800; }
+		.rrc .rrc-adv[data-level="unknown"] { color: var(--rrc-muted); }
+		.rrc .rrc-adv b { font-weight: 700; }
 		.rrc .rrc-bar--live .rrc-controls { gap: 6px; padding-bottom: 0; } /* Crest's narrow-desktop layout pads it for a row of its own */
 		.rrc .rrc-pick .rrc-trigger__text { flex: 1 1 auto; }
-		.rrc .rrc-order .rrc-trigger__value { max-width: none; }
-		.rrc .rrc-order .rrc-pop__row { grid-template-columns: minmax(0, 1fr) 14px; }
-		.rrc .rrc-order__icon { display: none; }
+		.rrc .rrc-goal .rrc-trigger__value { max-width: none; }
+		.rrc .rrc-goal .rrc-pop { left: auto; right: 0; }
+		.rrc .rrc-goal .rrc-pop__row { grid-template-columns: minmax(0, 1fr) 14px; }
+		.rrc .rrc-goal__icon { display: none; }
 		/* The main button: a fixed width, so it never moves or resizes between presses (its longest everyday label, "Ignite
 		   with Windproof Lighter", fits); the crime action, then the press dots and where, beneath. */
-		.rrc .rrc-go { width: 232px; height: 44px; justify-content: flex-start; padding: 0 12px; font-size: 13px; font-weight: 800; }
+		.rrc .rrc-go { width: 218px; height: 44px; justify-content: flex-start; padding: 0 10px; font-size: 13px; font-weight: 800; }
 		.rrc .rrc-go__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; text-align: left; }
 		.rrc :is(.rrc-go__verb, .rrc-go__meta) { overflow: hidden; text-overflow: ellipsis; }
 		.rrc .rrc-go__meta { font-size: 11px; font-weight: 600; opacity: .85; }
@@ -2252,51 +2262,34 @@
 		.rrc .rrc-dots { display: inline-flex; gap: 3px; margin-right: 6px; vertical-align: 1px; }
 		.rrc .rrc-dot { width: 6px; height: 6px; border: 1px solid currentColor; border-radius: 50%; }
 		.rrc .rrc-dot--on { background: currentColor; }
-		/* A press's problem in the button's second line for a few seconds, up to two lines, with a warn edge: nothing else is
-		   covered and nothing moves. */
-		.rrc .rrc-go .rrc-flash { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; line-height: 1.15; font-weight: 700; opacity: 1; }
-		.rrc .rrc-go .rrc-flash .rrc-icon { display: inline; margin-right: 3px; vertical-align: -2px; }
+		/* A press's problem shows in the band a few seconds; the button keeps a warn edge meanwhile, and nothing in it moves. */
 		.rrc .rrc-go[data-tone] { box-shadow: inset 0 0 0 2px var(--rrc-close); }
 		.rrc .rrc-go[data-tone="bad"] { box-shadow: inset 0 0 0 2px var(--rrc-below); }
-		.rrc .rrc-go[data-tone] .rrc-go__meta:not(.rrc-flash) { display: none; }
-		.rrc .rrc-flashline { display: none; } /* the phone's own line for it */
-		/* A touch screen at any width: a finger's sizes (TOUCH_CSS), and several lists on a line of their own under the first. */
+		/* Signed out: the brand, its pill, the message and the gear (on a phone the message on a line of its own). */
+		@container rrc (min-width: 641px) { .rrc .rrc-bar.rrc-bar--gated { grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-areas: "brand status band controls"; } }
+		@container rrc (max-width: 640px) { .rrc .rrc-bar.rrc-bar--gated { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand status controls" "band band band"; } }
+		/* A touch screen at any width: a finger's sizes. */
 		@media (pointer: coarse) {
 			${TOUCH_CSS}
-			.rrc .rrc-bar--live.rrc-bar--lists { grid-template-areas: "brand info controls" "lists lists lists"; grid-template-rows: 52px auto; }
 		}
-		/* Narrow (a phone, TornPDA): the skull, readouts, Order (as its icon: its menu shows the choice) and the gear, then the
-		   main button the bar's full width, in a place of its own. Under the button, lines of their own as needed: a press's
-		   problem (the button keeps naming where: there is no Target readout here), a lasting problem, whole, and the lists
-		   side by side (not while only an empty Not worth it would show). A finger's sizes throughout. */
+		/* Narrow (a phone, TornPDA): the skull (its name for screen readers, as Attack Advisor does), the pill, Goal (as its icon:
+		   its menu shows the choice) and the gear, then the main button the bar's full width, then the band. Pop-overs hang under
+		   the whole bar, its full width. A finger's sizes throughout. */
 		@container rrc (max-width: 719px) {
 			${TOUCH_CSS}
-			.rrc .rrc-bar--live, .rrc .rrc-bar--live.rrc-bar--lists { grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-rows: 48px auto auto auto auto; column-gap: 6px; padding: 0 8px;
-				grid-template-areas: "brand info order gear" "go go go go" "flash flash flash flash" "state state state state" "rows rows rows rows"; }
-			.rrc .rrc-bar--live .rrc-info { display: contents; }
-			.rrc .rrc-bar--live .rrc-readouts { grid-area: info; align-self: stretch; min-width: 0; border-left: 1px solid var(--rrc-line); }
-			.rrc .rrc-bar--live .rrc-info .rrc-more { grid-area: rows; flex-direction: row; align-self: stretch; position: static; margin: 0 -8px; border-left: 0; border-top: 1px solid var(--rrc-line); }
-			.rrc .rrc-bar--live .rrc-more--empty { display: none; }
-			.rrc .rrc-bar--live .rrc-more .rrc-toggle { min-height: 44px; }
-			.rrc .rrc-bar--live .rrc-state { grid-area: state; margin: 0 -8px; padding: 8px 10px; border-left: 0; border-top: 1px solid var(--rrc-line); }
-			.rrc .rrc-bar--live .rrc-state > span { display: block; overflow: visible; -webkit-line-clamp: unset; }
-			.rrc .rrc-flashline { grid-area: flash; display: flex; align-items: center; gap: 6px; margin: 0 -8px; padding: 8px 10px; border-top: 1px solid var(--rrc-line); background: var(--rrc-surface);
-				background: color-mix(in srgb, var(--rrc-close) 12%, var(--rrc-surface)); font-size: 12px; font-weight: 700; line-height: 1.3; color: var(--rrc-text); }
-			.rrc .rrc-flashline[data-tone="bad"] { background: color-mix(in srgb, var(--rrc-below) 12%, var(--rrc-surface)); }
-			.rrc .rrc-flashline .rrc-icon { flex: none; color: var(--rrc-close); }
-			.rrc .rrc-flashline[data-tone="bad"] .rrc-icon { color: var(--rrc-below); }
-			.rrc .rrc-go .rrc-flash { display: none; }
-			.rrc .rrc-go[data-tone] .rrc-go__meta:not(.rrc-flash) { display: block; }
+			.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-rows: 48px auto auto; column-gap: 6px; padding: 0 8px;
+				grid-template-areas: "brand status goal gear" "go go go go" "band band band band"; }
+			.rrc .rrc-bar--live .rrc-title { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 			.rrc .rrc-bar--live .rrc-controls { display: contents; }
-			.rrc .rrc-bar--live .rrc-order { grid-area: order; position: static; }
+			.rrc .rrc-bar--live .rrc-goal { grid-area: goal; position: static; }
 			.rrc .rrc-bar--live .rrc-gear { grid-area: gear; }
 			.rrc .rrc-bar--live .rrc-go { grid-area: go; width: auto; margin-bottom: 8px; }
-			.rrc .rrc-info .rrc-cell { padding: 0 6px; }
-			.rrc .rrc-info .rrc-target { display: none; }
+			.rrc .rrc-bar--live .rrc-more { position: static; }
 			.rrc .rrc-bar--live .rrc-pop { top: calc(100% - 4px); left: 0; right: 0; width: auto; min-width: 0; max-width: none; }
-			.rrc .rrc-order__trigger { width: 40px; padding: 0; justify-content: center; }
-			.rrc .rrc-order__trigger :is(.rrc-trigger__text, .rrc-trigger__chev) { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-			.rrc .rrc-order__icon { display: flex; color: var(--rrc-muted); }
+			.rrc .rrc-bar--live .rrc-advice-list { flex: 1 1 100%; }
+			.rrc .rrc-goal__trigger { width: 40px; padding: 0; justify-content: center; }
+			.rrc .rrc-goal__trigger :is(.rrc-trigger__text, .rrc-trigger__chev) { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+			.rrc .rrc-goal__icon { display: flex; color: var(--rrc-muted); }
 		}
 		/* The sheet's sections, as OC Autopilot's: a title and a line on what it does, then its settings in one framed list. */
 		.rrc .rrc-panel__section { padding: 18px 0; }
@@ -2316,6 +2309,13 @@
 		.rrc .rrc-choice__name { font-size: 12.5px; font-weight: 700; }
 		.rrc .rrc-choice__check { color: var(--rrc-primary-fg); visibility: hidden; }
 		.rrc .rrc-choice input:checked ~ .rrc-choice__check { visibility: visible; }
+		.rrc .rrc-money { display: flex; align-items: center; gap: 8px; }
+		.rrc .rrc-money__sign { font-size: 14px; font-weight: 700; color: var(--rrc-muted); }
+		.rrc .rrc-ppn { display: block; width: 100%; max-width: 160px; height: 32px; padding: 0 12px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; box-shadow: none; }
+		.rrc .rrc-ppn:hover { border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); }
+		.rrc .rrc-ppn:focus-visible { border-color: var(--rrc-accent); }
+		.rrc .rrc-ppn[data-bad="1"] { border-color: var(--rrc-below); }
+		@media (pointer: coarse) { .rrc .rrc-ppn { height: 40px; font-size: 16px; } }
 		.rrc .rrc-listen { font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--rrc-close); }
 		/* The sheet's copy of the latest result (Copy log's too). */
 		.rrc .rrc-last { font-size: 12px; font-weight: 700; color: var(--rrc-text); }
@@ -2331,10 +2331,10 @@
 
 	const Panel = {
 		// open: which list's pop-over is open ("park", "hand" or "left"), or false. flash: a press's problem shown in the main
-		// button's second line ({ text, tone }) until FLASH_MS after it, or null. docked: the bar was docked once Torn drew its
+		// band ({ text, tone }) until FLASH_MS after it, or null. docked: the bar was docked once Torn drew its
 		// list on this page; barTop: the bar's top as the member's last press (or that dock) left it. stray: where the main
 		// button was ({ rect, until }) while a press landing there is the bar's.
-		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, frame: 0, clickOwed: false,
+		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, goalOpen: false, frame: 0, clickOwed: false,
 		flash: null, flashTimer: 0, docked: false, barTop: null, stray: null,
 		// Torn's changes and replies redraw the bar once per frame, however many come in it (a hidden tab draws when shown).
 		refresh() { if (booted && !this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; safe("panel", () => this.draw()); }); },
@@ -2352,7 +2352,7 @@
 			const pass = !!crime && Gate.pass();
 			const plan = pass ? planNow() : null;
 			const a = plan?.queue[0] || null;
-			// A list's pop-over closes once that list is empty (its readout may be gone): it never comes back by itself.
+			// A list's pop-over closes once that list is empty (its pill is gone): it never comes back by itself.
 			if (this.open && !(plan && this.lists(plan)[this.open]?.length)) this.open = false;
 			if (!crime) {
 				this.box?.remove();
@@ -2363,10 +2363,10 @@
 				// Taken only with the HTML built from it, so a throw while building leaves the button and what it presses as they were.
 				this.plan = plan;
 				if (html !== this.html) { // unchanged: leave the DOM alone
-					// Keyboard users keep their place: on the button they press over and over, in the Order menu or in the pop-over.
+					// Keyboard users keep their place: on the button they press over and over, in the Goal menu or in the pop-over.
 					const f = box.contains(document.activeElement) ? document.activeElement : null;
-					const keep = f && (f.matches(".rrc-order input") ? `.rrc-order input[value="${f.value}"]` : f.matches(".rrc-park") ? `.rrc-park[data-i="${f.dataset.i}"]` :
-						f.matches(".rrc-more__pop") ? "#" + f.id : [".rrc-go", ".rrc-order__trigger", ".rrc-toggle--park", ".rrc-toggle--hand", ".rrc-toggle--left"].find((s) => f.matches(s)));
+					const keep = f && (f.matches(".rrc-goal input") ? `.rrc-goal input[value="${f.value}"]` : f.matches(".rrc-park") ? `.rrc-park[data-i="${f.dataset.i}"]` :
+						f.matches(".rrc-more__pop") ? "#" + f.id : [".rrc-go", ".rrc-goal__trigger", ".rrc-toggle--park", ".rrc-toggle--hand", ".rrc-toggle--left"].find((s) => f.matches(s)));
 					const go = q(box, ".rrc-go");
 					box.innerHTML = this.html = html;
 					// The main button stays the same element across redraws: the new one's text and step move onto it.
@@ -2379,7 +2379,7 @@
 					}
 					if (keep) q(box, keep)?.focus();
 				}
-				box.toggleAttribute("data-pop-open", this.orderOpen || !!this.open); // an open menu over Torn's list
+				box.toggleAttribute("data-pop-open", this.goalOpen || !!this.open); // an open menu over Torn's list
 				// Once Torn draws its list, the page scrolls once so the bar sits at its sticky top: from then on only Torn's list
 				// moves under it, and the button stays under the member's mouse.
 				if (pass && !this.docked && q(root, ".virtual-item")) { this.docked = true; this.dock(); this.barTop = box.getBoundingClientRect().top; }
@@ -2399,7 +2399,7 @@
 			option?.setAttribute("data-rrc-aim", "");
 			this.aim = option;
 		},
-		// A result: kept for the sheet's line; a problem (warn or bad) also shows in the main button's second line for
+		// A result: kept for the sheet's line; a problem (warn or bad) also shows in the band for
 		// FLASH_MS, and any other result ends one shown.
 		say(text, tone = "") {
 			const problem = tone === "warn" || tone === "bad";
@@ -2428,13 +2428,14 @@
 		// Presses landing where the main button was just before the bar moved (the member's mouse held still as the bar went to
 		// its sticky top), in the STRAY_MS after it moved or was last pressed: stopped in the capture phase before Torn's page
 		// sees them (pointer down and up, mouse down and up, click, and a double, middle or right click's events), and the
-		// mouse-down is a press of the main button. Each one keeps the spot the bar's a while longer. A press on any of RR's own
-		// parts (the bar and its pop-overs, the settings sheet, the pills and the recipe pop-up) is never one.
+		// mouse-down is a press of the main button. Each one keeps the spot the bar's a while longer. A press on the main button
+		// itself, a pop-over, the settings sheet, the recipe pop-up, a row's $ pill or the picker's material stats is never one;
+		// the rest of the bar is (after a short re-dock its band sits where the button was: a spam press there is the button's).
 		catchStrays() {
 			let caught = false, pointer = false;
 			const at = (e) => {
 				const z = this.stray, r = z?.rect;
-				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc") &&
+				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc-go, .rrc-pop, .rrc-overlay, .rrc-tip, .rrc-pill, .rrc-matstats") &&
 					e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
 			};
 			for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "dblclick", "contextmenu"]) window.addEventListener(type, (e) => {
@@ -2508,11 +2509,11 @@
 				});
 				box.addEventListener("keydown", (e) => {
 					if (e.repeat && e.target.matches(".rrc-go, .rrc-park")) e.preventDefault(); // a held key repeats clicks: never more than one action per press
-					// In the Order menu the arrows move between options without choosing one; Enter (or Space, natively) chooses.
-					if (!e.target.matches(".rrc-order input")) return;
-					const all = qa(box, ".rrc-order input"), step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+					// In the Goal menu the arrows move between options without choosing one; Enter (or Space, natively) chooses.
+					if (!e.target.matches(".rrc-goal input")) return;
+					const all = qa(box, ".rrc-goal input"), step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
 					if (step) { e.preventDefault(); all[(all.indexOf(e.target) + step + all.length) % all.length].focus(); }
-					else if (e.key === "Enter") { e.preventDefault(); this.pickOrder(e.target.value); }
+					else if (e.key === "Enter") { e.preventDefault(); this.pickGoal(e.target.value); }
 				});
 				Object.assign(this, { box, html: "" });
 			}
@@ -2528,44 +2529,40 @@
 			if (Gate.nextTryAt > nowMs()) return ["unavailable", "Sign-in server unavailable. Trying again in a minute."];
 			return ["verifying", "Checking membership…"];
 		},
-		// Signed out: brand, gear and one line; no main button.
+		// Attack Advisor's status pill: [tone ("ok", "warn" or "wait"), icon, a few words, the whole of it on hover].
+		pill([tone, i, text, title = text]) { return `<p class="rrc-status" data-tone="${tone}" title="${esc(title)}">${icon(i, 12)}<span>${esc(text)}</span></p>`; },
+		// Signed out: brand, its pill, the gear and one line; no main button.
 		gated() {
 			const [state, text] = this.access();
-			return `<section class="rrc-bar rrc-bar--gated" aria-label="RR Crimes" data-access="${state}">${BRAND}<div class="rrc-controls">${GEAR}</div>` +
+			const pill = { nokey: ["warn", "key", "Signed out"], denied: ["warn", "lock", "Access refused"], verifying: ["wait", "timer", "Checking…"], unavailable: ["warn", "warn", "Server unavailable"] }[state];
+			return `<section class="rrc-bar rrc-bar--gated" aria-label="RR Crimes" data-access="${state}">${BRAND}${this.pill([...pill, text])}<div class="rrc-controls">${GEAR}</div>` +
 				`<div class="rrc-band"><p class="rrc-gate" role="status"><span class="rrc-gate__icon">${icon(GATE_ICON[state], 16)}</span><span>${esc(text)}</span></p></div></section>`;
 		},
 		// The member's three lists, from a plan: Your call (parked steps, the member's to time), Finish by hand and Not worth it
 		// (the targets the button leaves, split by why).
 		lists(p) { return { park: p.parked, hand: p.left.filter((x) => !worthless(x.why)), left: p.left.filter((x) => worthless(x.why)) }; },
-		// Signed in, on one line: the brand; the readouts (Target, Step, Profit, Ready, then Your call, Finish by hand and Not
-		// worth it, each opening its own list), or a lasting problem in their place; Order, the main button and the gear. A
-		// press's problem shows in the main button's second line a while (flash). Reads state only, so the node suite calls it.
+		// Signed in, on one line: the brand, the status pill, the Goal menu, the main button and the gear. Under it the band,
+		// while it has something to show: a lasting problem, a press's problem (a while: flash), the lists (each a pill that
+		// opens its own list), fire advice for the member's own steps, the Merits notes and a nerve note. Reads state only, so
+		// the node suite calls it.
 		body(a, p = this.plan) {
-			const o = order(), named = (subID) => TornData.targets.get(subID) || { building: "", scenario: "" }, t = a && named(a.subID);
-			// A failed target's recipe and profit mean nothing any more: its Step and Profit show "—".
-			const recipe = t && a.kind !== "dismiss" && Recipes.byName.get(String(t.scenario).toLowerCase());
-			const all = recipe && p.data === "ok" ? Arson.recipeSteps(recipe).filter((s) => s.kind !== "evidence") : [];
-			const steps = all.some((s) => s.item === null) ? [] : all; // an item the server's list lacks: no half-named steps
-			const total = steps.length + 1; // the recipe's steps (Torn's Plant aside), then Collect
-			// Recipe steps done: the target's successful Place, Ignite, Stoke and Dampen replies.
-			const done = a ? ActionLog.get(a.subID).filter((e) => STEP_KINDS.some((k) => ACTION[k] === e.crimeID) && won(e)).length : 0;
-			const at = !a ? 0 : a.kind === "collect" ? total : STEP_KINDS.includes(a.kind) ? done + 1 : 0;
-			const ppn = recipe && p.data === "ok" ? Arson.sumsFor(t, recipe).ppn : null; // the planner's figure, as the pill shows
-			const cell = (label, value, cls = "", title = "") => `<div class="rrc-cell${cls}"${title ? ` title="${esc(title)}"` : ""}><dt class="rrc-label">${label}</dt>` +
-				`<dd class="rrc-value"><b>${esc(value)}</b></dd></div>`;
+			const g = goal(), named = (subID) => TornData.targets.get(subID) || { building: "", scenario: "" }, t = a && named(a.subID);
 			// No list from Torn yet: nothing is planned. Recipes or prices not in: nothing is queued but dismiss and Collect. Until
-			// it is over, the readouts' place says which: [icon, its words (HTML), the whole of it]. Torn's list unread: why, in
-			// a few words that fit on a phone (the whole note is in the settings sheet).
+			// it is over, the band says which, whole: [icon, its words (HTML), the whole of it, the pill's few words]. Torn's list
+			// unread: why, in a few words (the whole note is on hover and in the settings sheet).
 			const [what, loading] = p.data === "no-recipes" ? ["Recipes", Recipes.state === "loading"] : ["Prices", Materials.state === "loading"];
-			const said = (i, text) => [i, esc(text), text];
-			const state = p.data === "ok" ? null : p.data === "no-list" ? (nowMs() < listDue ? said("timer", "Waiting for Torn's list…") :
-				["warn", `Can't read Torn's list — <b class="rrc-state__why">${esc(listenWhy())}</b> (reload)`, listLost()]) :
-				p.data === "no-targets" ? said("info", "No arson targets right now") : loading ? said("timer", `Loading ${what.toLowerCase()}…`) : said("warn", `${what} unavailable — retrying`);
-			const readouts = state ? `<p class="rrc-state" role="status" data-tone="${state[0] === "warn" ? "warn" : ""}" title="${esc(state[2])}">${icon(state[0], 14)}<span>${state[1]}</span></p>` :
-				`<dl class="rrc-readouts">${cell("Target", t ? t.building : "—", " rrc-target", t ? `${t.building} · ${t.scenario}` : "")}${
-					cell("Step", a && steps.length ? `${at} of ${total}` : "—")}${cell("Profit", ppn === null ? "—" : usdK(ppn), "", "Profit per nerve")}${cell("Ready", String(p.queue.length), " rrc-ready")}</dl>`;
+			const said = (i, text, short) => [i, esc(text), text, short];
+			const state = p.data === "ok" ? null : p.data === "no-list" ? (nowMs() < listDue ? said("timer", "Waiting for Torn's list…", "Waiting on Torn") :
+				["warn", `Can't read Torn's list — <b class="rrc-state__why">${esc(listenWhy())}</b> (reload)`, listLost(), "Can't read Torn's list"]) :
+				p.data === "no-targets" ? said("info", "No arson targets right now", "No targets") : loading ? said("timer", `Loading ${what.toLowerCase()}…`, "Loading…") :
+				said("warn", `${what} unavailable — retrying`, `${what} unavailable`);
+			// The pill: the problem in a few words, else how many presses are ready, else what the button waits for.
+			const count = p.queue.length, nerve = p.nerve, short = p.waiting.filter((w) => w.needs);
+			const pill = state ? [state[0] === "warn" ? "warn" : "wait", state[0], state[3], state[2]] : count ? ["ok", "check", `${count} ready`, `${count} ready for the button`] :
+				short.length && nerve.known ? ["warn", "timer", `Nerve ${nerve.current}/${nerve.max} — waiting`, "Waiting for nerve to start the next job"] :
+				p.burning.length || p.waiting.length ? ["wait", "timer", "Waiting on Torn"] : p.parked.length ? ["wait", "info", "Your call"] : ["wait", "info", "Nothing to press"];
 			// The lists: Your call's parked steps each with its own button; a left target with why (a stuck one's Reset tries its
-			// step again). A readout for each (Your call and Finish by hand only while they hold something) opens its own list.
+			// step again). A pill for each list holding something opens it.
 			const L = this.lists(p);
 			const rows = {
 				park: L.park.map((x) => {
@@ -2580,39 +2577,60 @@
 						`<button type="button" class="rrc-btn rrc-btn--ghost rrc-mini rrc-reset" data-sub="${x.subID}" data-name="${esc(n.building)}" aria-label="Reset ${esc(n.building)}">Reset</button>` : ""}</li>`;
 				})])),
 			};
-			const LISTS = [["park", "Your call", "rrc-parklist"], ["hand", "Finish by hand", "rrc-handlist"], ["left", "Not worth it", "rrc-leftfor"]];
-			const shown = LISTS.filter(([k]) => k === "left" || L[k].length);
-			const more = `<div class="rrc-cell rrc-more${shown.length > 1 ? " rrc-more--rows" : ""}${shown.some(([k]) => L[k].length) ? "" : " rrc-more--empty"}">${shown.map(([k, label]) =>
-				`<button type="button" class="rrc-toggle rrc-toggle--${k}" aria-controls="rrc-pop-${k}" aria-expanded="${this.open === k}"${L[k].length ? "" : " disabled"}>` +
-				`<span class="rrc-label">${label}</span><span class="rrc-value"><b>${L[k].length}</b></span></button>`).join("")}${LISTS.map(([k, label, cls]) =>
+			const shown = [["park", "Your call", "rrc-parklist"], ["hand", "Finish by hand", "rrc-handlist"], ["left", "Not worth it", "rrc-leftfor"]].filter(([k]) => L[k].length);
+			const more = shown.length ? `<div class="rrc-more">${shown.map(([k, label]) =>
+				`<button type="button" class="rrc-toggle rrc-toggle--${k}" aria-controls="rrc-pop-${k}" aria-expanded="${this.open === k}">` +
+				`<span class="rrc-label">${label}</span><span class="rrc-value"><b>${L[k].length}</b></span></button>`).join("")}${shown.map(([k, label, cls]) =>
 				`<div class="rrc-pop rrc-more__pop" id="rrc-pop-${k}" role="dialog" aria-label="${label}" tabindex="-1"${this.open === k ? "" : " hidden"}>` +
-				`<p class="rrc-more__head">${label}</p><ul class="${cls}">${rows[k].join("")}</ul></div>`).join("")}</div>`;
-			// Order: Attack Advisor's trigger and radio pop-up, open while orderOpen (so a redraw keeps it as it was).
-			const picker = `<div class="rrc-pick rrc-order"><span class="rrc-vh" id="rrc-order-label">Order</span>` +
-				`<button type="button" class="rrc-trigger rrc-order__trigger" aria-controls="rrc-order-pop" aria-expanded="${this.orderOpen}" aria-labelledby="rrc-order-label rrc-order-value">` +
-				`<span class="rrc-order__icon">${icon("sort", 18)}</span><span class="rrc-trigger__text"><span class="rrc-trigger__over" aria-hidden="true">Order</span><span class="rrc-trigger__value" id="rrc-order-value">${
-					ORDERS.find(([v]) => v === o)[2]}</span></span>${icon("chevron", 14, "rrc-trigger__chev")}</button>` +
-				`<div class="rrc-pop" id="rrc-order-pop" role="radiogroup" aria-labelledby="rrc-order-label"${this.orderOpen ? "" : " hidden"}>${ORDERS.map(([v, label]) =>
-					`<label class="rrc-pop__row"><input type="radio" name="rrc-order" value="${v}"${v === o ? " checked" : ""}><span class="rrc-pop__text">` +
-					`<span class="rrc-pop__name">${label}</span></span>${icon("check", 14, "rrc-pop__check")}</label>`).join("")}</div></div>`;
+				`<p class="rrc-more__head">${label}</p><ul class="${cls}">${rows[k].join("")}</ul></div>`).join("")}</div>` : "";
+			// Advice, each [level, icon, its words (HTML), why on hover]. Fire advice for a parked step (the member presses its own
+			// button, in Your call): "Stoke now" and "Dampen now" are alerts, first; several fires needing nothing share a line.
+			const adv = ([level, i, html, why]) => `<li class="rrc-adv" data-level="${level}"${why ? ` title="${esc(why)}"` : ""}>${icon(i, 14, "rrc-adv__icon")}<span class="rrc-adv__text">${html}</span></li>`;
+			const fire = (x) => (x.kind === "dampen" ? "Dampen" : "Stoke") + " · " + named(x.subID).building;
+			const calm = p.fire.filter((x) => x.advice === "Not needed"), level = (x) => (/ now$/.test(x.advice) ? 0 : /^Wait/.test(x.advice) ? 1 : 2);
+			const advice = p.fire.filter((x) => calm.length < 2 || !calm.includes(x)).sort((x, y) => level(x) - level(y)).map((x) => {
+				const now = !level(x), words = x.advice === "Not needed" ? (x.kind === "dampen" ? "Dampen" : "Stoke") + " not needed" : x.advice;
+				return [now ? "alert" : level(x) === 1 ? "caution" : "ok", now ? "siren" : "fire", `${esc(words)} · <b>${esc(named(x.subID).building)}</b>`,
+					x.why + (now ? " — press it in Your call" : "")];
+			});
+			if (calm.length > 1) advice.push(["ok", "fire", `${calm.length} fires: nothing needed`, calm.map((x) => `${fire(x)}: ${x.why}`).join("; ")]);
+			// Merits: the Arsonal checklist (items seen used in this browser), the items no recipe uses, Cooking With Gas.
+			const ar = p.merits.arsonal;
+			if (g === "merits" && ar.length) {
+				const hand = ar.filter((i) => i.byHand && !i.used).map((i) => i.name), cooking = p.merits.cooking.map((c) => named(c.subID).building);
+				advice.push(["merit", "star", `Arsonal ${ar.filter((i) => i.used).length}/${ar.length} seen`, "Arsonal: use every arson item. Not seen used here yet: " + (ar.filter((i) => !i.used).map((i) => i.name).join(", ") || "none")]);
+				if (hand.length) advice.push(["merit", "star", `Use by hand: ${esc(hand.join(" · "))}`, "No recipe uses these: use each one yourself for Arsonal"]);
+				if (cooking.length) advice.push(["merit", "fire", `Cooking With Gas: ${esc(cooking.join(" · "))}`, "Destroy a 5-area building in under 30 seconds (Thermite helps): yours to do by hand"]);
+			}
+			// Nerve: not read (no limit), or what the next start needs (what started jobs owe, plus its whole job).
+			if (p.data === "ok" && !nerve.known) advice.push(["unknown", "info", "Nerve unknown — jobs start without a nerve check", "Torn's nerve bar could not be read on this page"]);
+			else if (short.length) advice.push(["caution", "timer", `Nerve ${nerve.current}/${nerve.max} · next start needs ${nerve.owed + Math.min(...short.map((w) => w.needs))}`,
+				`Started jobs still need ${nerve.owed} nerve; ${short.length} not started wait for more`]);
+			const f = this.flash, tone = f ? ` data-tone="${f.tone}"` : "";
+			const items = (state ? `<p class="rrc-state" role="status" data-tone="${state[0] === "warn" ? "warn" : ""}" title="${esc(state[2])}">${icon(state[0], 14)}<span>${state[1]}</span></p>` : "") +
+				(f ? `<p class="rrc-flash" data-tone="${f.tone}">${icon("warn", 14)}<span>${esc(f.text)}</span></p>` : "") + more +
+				(advice.length ? `<ul class="rrc-advice-list" aria-label="Advice">${advice.map(adv).join("")}</ul>` : "");
+			// Goal: Attack Advisor's trigger and radio pop-up, open while goalOpen (so a redraw keeps it as it was).
+			const picker = `<div class="rrc-pick rrc-goal"><span class="rrc-vh" id="rrc-goal-label">Goal</span>` +
+				`<button type="button" class="rrc-trigger rrc-goal__trigger" aria-controls="rrc-goal-pop" aria-expanded="${this.goalOpen}" aria-labelledby="rrc-goal-label rrc-goal-value">` +
+				`<span class="rrc-goal__icon">${icon("goal", 18)}</span><span class="rrc-trigger__text"><span class="rrc-trigger__over" aria-hidden="true">Goal</span><span class="rrc-trigger__value" id="rrc-goal-value">${
+					GOALS.find(([v]) => v === g)[1]}</span></span>${icon("chevron", 14, "rrc-trigger__chev")}</button>` +
+				`<div class="rrc-pop" id="rrc-goal-pop" role="radiogroup" aria-labelledby="rrc-goal-label"${this.goalOpen ? "" : " hidden"}>${GOALS.map(([v, label, about]) =>
+					`<label class="rrc-pop__row"><input type="radio" name="rrc-goal" value="${v}"${v === g ? " checked" : ""}><span class="rrc-pop__text">` +
+					`<span class="rrc-pop__name">${label}</span><span class="rrc-pop__sub">${about}</span></span>${icon("check", 14, "rrc-pop__check")}</label>`).join("")}</div></div>`;
 			// The main button names the crime action ("Place Kerosene"), the same for each press it takes: an item step is
 			// three (open the items, choose, Torn's button: the only one that costs nerve), with three dots under the label that
-			// fill one per press (data-step: which click the next press makes on the page as it is). Where, beneath.
+			// fill one per press (data-step: which click the next press makes on the page as it is). Where, beneath. A label too
+			// long for the button's fixed width is whole on hover.
 			const step = a && stepOf(a), verb = a ? a.verb : "", pressed = { open: 0, choose: 1, press: 2 }[step];
 			const meta = a ? [t.building, a.sub, a.nerve + " nerve"].filter(Boolean).join(" · ") : "";
 			const dots = a?.item ? `<span class="rrc-dots" role="img" aria-label="Press ${pressed + 1} of 3">${[0, 1, 2].map((i) =>
 				`<span class="rrc-dot${i < pressed ? " rrc-dot--on" : ""}"></span>`).join("")}</span>` : "";
-			// A press's problem shows a while: on a desktop in the button's second line (the first still says what the next press
-			// does; the Target readout names where), on a phone on a line of its own in the bar, the button keeping where (its
-			// Target readout is hidden there). A label too long for the button's fixed width is whole on hover.
-			const f = this.flash, tone = f ? ` data-tone="${f.tone}"` : "";
-			const sub = (text, lead = "") => `<span class="rrc-go__meta">${lead}${esc(text)}</span>` + (f ? `<span class="rrc-go__meta rrc-flash" data-tone="${f.tone}">${icon("warn", 12)}${esc(f.text)}</span>` : "");
 			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go" data-step="${step}" title="${esc([verb, meta].filter(Boolean).join(" · "))}"${tone}>` +
-				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span>${sub(meta, dots)}</span></button>` :
-				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled${tone}><span class="rrc-go__text"><span class="rrc-go__verb">Waiting</span>${sub("Nothing to click right now")}</span></button>`;
-			return `<section class="rrc-bar rrc-bar--live${shown.length > 1 ? " rrc-bar--lists" : ""}" aria-label="RR Crimes" data-readouts="some">${BRAND}<div class="rrc-info">${readouts}${more}</div>` +
-				`<div class="rrc-controls">${picker}${go}${GEAR}</div>${f ? `<p class="rrc-flashline" data-tone="${f.tone}" aria-hidden="true">${icon("warn", 14)}<span>${esc(f.text)}</span></p>` : ""}` +
-				`<p class="rrc-vh" role="status">${f ? esc(f.text) : ""}</p></section>`;
+				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span><span class="rrc-go__meta">${dots}${esc(meta)}</span></span></button>` :
+				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled${tone}><span class="rrc-go__text"><span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></span></button>`;
+			return `<section class="rrc-bar rrc-bar--live" aria-label="RR Crimes">${BRAND}${this.pill(pill)}<div class="rrc-controls">${picker}${go}${GEAR}</div>` +
+				(items ? `<div class="rrc-band"><div class="rrc-row">${items}</div></div>` : "") + `<p class="rrc-vh" role="status">${f ? esc(f.text) : ""}</p></section>`;
 		},
 		// The gear's sheet (OC Autopilot's settings panel): one titled section per subject, each with a line on what it does,
 		// then the version. Opening it again only puts the cursor back in the key field.
@@ -2623,16 +2641,18 @@
 			const sheet = el("div", "rrc rrc-overlay", `<section class="rrc-panel" role="dialog" aria-modal="true" aria-labelledby="rrc-settings-title">` +
 				`<header class="rrc-panel__head"><div class="rrc-panel__crest">${skull(32)}<span class="rrc-panel__titles"><span class="rrc-panel__eyebrow">Ruthless Reborn</span>` +
 				`<h2 class="rrc-panel__title" id="rrc-settings-title">RR Crimes settings</h2></span></div><button type="button" class="rrc-btn rrc-btn--icon rrc-close" aria-label="Close settings">${icon("close", 16)}</button></header>` +
-				`<div class="rrc-panel__body">${section("account", "Account", "Sign in with your Torn API key: Ruthless Reborn members only. Copy log copies what the button did, for a bug report.",
+				`<div class="rrc-panel__body">${section("ppn", "Min PPN", "The least profit per nerve (PPN) a job must make for the button to start it, with the goal on Profit. Merits ignores it. $5,000 until you set it.",
+					`<div class="rrc-money"><span class="rrc-money__sign" aria-hidden="true">$</span><input type="number" class="rrc-ppn" id="rrc-min-ppn" min="0" step="100" inputmode="numeric" value="${minPpn()}" aria-labelledby="rrc-set-ppn"></div>`)}` +
+				section("order", "Order", "Which target the main button works first, after the jobs already started.",
+					`<div class="rrc-choices" role="radiogroup" aria-labelledby="rrc-set-order">${ORDERS.map(([v, label]) => `<label class="rrc-choice">` +
+						`<input type="radio" name="rrc-order-set" value="${v}"><span class="rrc-choice__name">${label}</span>${icon("check", 16, "rrc-choice__check")}</label>`).join("")}</div>`) +
+				section("account", "Account", "Sign in with your Torn API key: Ruthless Reborn members only. Copy log copies what the button did, for a bug report.",
 					`<div class="rrc-key"><p class="rrc-key__status" id="rrc-key-status" role="status"></p><label class="rrc-key__label" for="rrc-key">Torn API key</label>` +
 					`<input type="password" class="rrc-key__input" id="rrc-key" placeholder="Public Access key" autocomplete="off" spellcheck="false" aria-describedby="rrc-key-status">` +
 					`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--primary rrc-save">${icon("check", 14)}Save key</button></div></div>` +
 					`<div class="rrc-key__actions"><button type="button" class="rrc-btn rrc-btn--ghost rrc-copy">Copy log</button></div>` +
 					`<p class="rrc-listen" role="status" hidden></p>` +
-					`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea>`)}` +
-				section("button", "Button", "Which target the main button works first. The Order menu on the bar is the same setting.",
-					`<div class="rrc-choices" role="radiogroup" aria-labelledby="rrc-set-button">${ORDERS.map(([v, label]) => `<label class="rrc-choice">` +
-						`<input type="radio" name="rrc-order-set" value="${v}"><span class="rrc-choice__name">${label}</span>${icon("check", 16, "rrc-choice__check")}</label>`).join("")}</div>`) +
+					`<p class="rrc-last" role="status"></p><textarea class="rrc-logtext" readonly hidden aria-label="RR Crimes log" spellcheck="false"></textarea>`) +
 				// The Ledger's display toggles, a section per group; a setting under another shows while that one is on.
 				DISPLAY.map(([title, about, rows], i) => section("d" + i, title, about, `<div class="rrc-list">${rows.map(([k, label, , under]) =>
 					`<div class="rrc-setting${under ? " rrc-setting--sub" : ""}"${under ? ` data-under="${under}"` : ""}><span class="rrc-setting__name" id="rrc-d-${k}">${esc(label)}</span>` +
@@ -2643,9 +2663,9 @@
 			let down = false;
 			sheet.addEventListener("mousedown", (e) => { down = e.target === sheet; });
 			sheet.addEventListener("click", (e) => { if (e.target === sheet) { if (down) this.closeSettings(); } else this.onClick(e); });
-			sheet.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches(".rrc-key__input")) void this.save(); });
+			sheet.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches(".rrc-ppn")) this.pickMinPpn(e.target); else if (e.key === "Enter" && e.target.matches(".rrc-key__input")) void this.save(); });
 			// An Order choice, by mouse or the arrow keys (a radio group's own keys).
-			sheet.addEventListener("change", (e) => { if (e.isTrusted && e.target.name === "rrc-order-set") this.pickOrder(e.target.value, true); });
+			sheet.addEventListener("change", (e) => { if (e.isTrusted && e.target.name === "rrc-order-set") this.pickOrder(e.target.value); else if (e.isTrusted && e.target.matches(".rrc-ppn")) this.pickMinPpn(e.target); });
 			document.addEventListener("keydown", this.onEsc);
 			document.body.appendChild(sheet);
 			this.sheet = sheet;
@@ -2670,33 +2690,50 @@
 			const d = display();
 			for (const b of qa(this.sheet, "[data-display]")) b.setAttribute("aria-checked", String(d[b.dataset.display]));
 			for (const r of qa(this.sheet, "[data-under]")) r.hidden = !d[r.dataset.under];
-			const o = order();
+			const o = order(), ppn = q(this.sheet, ".rrc-ppn");
 			for (const i of qa(this.sheet, '[name="rrc-order-set"]')) i.checked = i.value === o;
+			if (ppn !== document.activeElement && !ppn.hasAttribute("data-bad") && ppn.value !== String(minPpn())) ppn.value = String(minPpn());
 			// Torn's list unread: the whole note (how it listens, which part failed), which the bar shortens.
 			const listen = q(this.sheet, ".rrc-listen"), lost = this.plan?.data === "no-list" && nowMs() >= listDue ? listLost() : "";
 			if (listen.textContent !== lost) listen.textContent = lost;
 			listen.hidden = !lost;
 		},
-		// The Order menu opens on its chosen option and closes back to its trigger. A choice ends the picker run the last
+		// The Goal menu opens on its chosen option and closes back to its trigger. A choice ends the picker run the last
 		// press opened, as every bar button but the presses does.
-		setOrderOpen(open) {
-			this.orderOpen = open;
+		setGoalOpen(open) {
+			this.goalOpen = open;
 			this.drawNow();
-			q(this.box, open ? ".rrc-order input:checked" : ".rrc-order__trigger")?.focus();
+			q(this.box, open ? ".rrc-goal input:checked" : ".rrc-goal__trigger")?.focus();
+		},
+		pickGoal(value) {
+			storeSet(GOAL_STORAGE, value);
+			Runner.opened = null;
+			this.setGoalOpen(false);
 		},
 		// A list's pop-over opens with the focus on the pop-over itself, never on a button in it: a key pressed right after
-		// opening must not click Torn's page (its buttons are one Tab away). It closes back to the readout that opened it.
+		// opening must not click Torn's page (its buttons are one Tab away). It closes back to the pill that opened it.
 		setMoreOpen(open) {
 			const was = this.open;
 			this.open = open;
 			this.drawNow();
 			(open ? q(this.box, `#rrc-pop-${open}`) : q(this.box, `.rrc-toggle--${was}:not(:disabled)`) || q(this.box, ".rrc-toggle--left"))?.focus();
 		},
-		// From the sheet (inSheet) the focus stays on the choice.
-		pickOrder(value, inSheet = false) {
+		// Order, from the sheet: the focus stays on the choice.
+		pickOrder(value) {
 			storeSet(ORDER_STORAGE, value);
 			Runner.opened = null;
-			if (inSheet) this.drawNow(); else this.setOrderOpen(false);
+			this.drawNow();
+		},
+		// Min PPN, from the sheet's field: a number of 0 or more is kept (and the button plans by it at once); anything else is
+		// marked and not kept.
+		pickMinPpn(input) {
+			const v = input.value.trim() === "" ? NaN : Number(input.value);
+			const ok = Number.isFinite(v) && v >= 0;
+			if (ok) input.removeAttribute("data-bad"); else input.setAttribute("data-bad", "1");
+			if (!ok || String(v) === storeGet(MIN_PPN_STORAGE)) return;
+			storeSet(MIN_PPN_STORAGE, String(v));
+			Runner.opened = null;
+			this.drawNow();
 		},
 		async save() {
 			const value = (this.sheet && q(this.sheet, ".rrc-key__input"))?.value.trim() || "";
@@ -2714,10 +2751,10 @@
 		press(b, key = false) {
 			const a = this.actionOf(b); // as drawn when pressed
 			if (!a) return;
-			// The Order menu closes first, and the main button's press closes an open list's pop-over (it hangs over
+			// The Goal menu closes first, and the main button's press closes an open list's pop-over (it hangs over
 			// Torn's list); a parked step's press keeps it open for that step's next press.
 			const go = b.matches(".rrc-go");
-			if (this.orderOpen || (go && this.open)) { Object.assign(this, { orderOpen: false, open: go ? false : this.open }); this.drawNow(); }
+			if (this.goalOpen || (go && this.open)) { Object.assign(this, { goalOpen: false, open: go ? false : this.open }); this.drawNow(); }
 			// The bar moved since the member's last press (they scrolled up) and is away from its sticky top: this press only
 			// puts it back, with no click on Torn. (A page that only grew, its bar where it was, is pressed as it is.)
 			const top = this.box.getBoundingClientRect().top, docks = (this.barTop === null || Math.abs(top - this.barTop) >= 1) && this.dock();
@@ -2738,7 +2775,7 @@
 		},
 		onClick(e) {
 			if (!e.isTrusted) return; // only a member's own click acts; no other script can drive the bar
-			if (e.target.matches?.(".rrc-order input")) return this.pickOrder(e.target.value); // an Order option, clicked or Space
+			if (e.target.matches?.(".rrc-goal input")) return this.pickGoal(e.target.value); // a Goal option, clicked or Space
 			const b = e.target.closest?.("button");
 			if (!b) return;
 			// Any other button ends the picker run the last press opened: Torn closing that picker meanwhile (its click-outside
@@ -2750,7 +2787,7 @@
 				if (e.detail > 0 && this.clickOwed) this.clickOwed = false;
 				else this.press(b, e.detail === 0);
 			}
-			else if (b.matches(".rrc-order__trigger")) this.setOrderOpen(!this.orderOpen);
+			else if (b.matches(".rrc-goal__trigger")) this.setGoalOpen(!this.goalOpen);
 			else if (b.matches("[data-display]")) {
 				const d = display();
 				d[b.dataset.display] = !d[b.dataset.display];
@@ -2805,16 +2842,16 @@
 				if (records.some(counts)) Panel.refresh();
 			}).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "aria-disabled", "aria-expanded"] });
 			Ledger.listen();
-			// The Order menu and a list's pop-over close on a click outside them (a click inside may have
+			// The Goal menu and a list's pop-over close on a click outside them (a click inside may have
 			// redrawn the bar: its old menu is still an ancestor), and on Escape, back to their trigger. The pop-over stays
 			// open through a parked step's own clicks on Torn's page (not the member's), for that step's next press.
 			document.addEventListener("click", (e) => {
-				if (Panel.orderOpen && !e.target.closest?.(".rrc-order")) { Panel.orderOpen = false; Panel.refresh(); }
+				if (Panel.goalOpen && !e.target.closest?.(".rrc-goal")) { Panel.goalOpen = false; Panel.refresh(); }
 				if (Panel.open && e.isTrusted && !e.target.closest?.(".rrc-more")) { Panel.open = false; Panel.refresh(); }
 			});
 			document.addEventListener("keydown", (e) => {
 				if (e.key !== "Escape") return;
-				if (Panel.orderOpen) Panel.setOrderOpen(false);
+				if (Panel.goalOpen) Panel.setGoalOpen(false);
 				else if (Panel.open) Panel.setMoreOpen(false);
 			});
 			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
