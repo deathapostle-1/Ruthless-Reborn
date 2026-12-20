@@ -820,7 +820,7 @@
 	const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
 	// The project lead's "Not worth it" is the profit reasons a target is left for; every other reason needs the member's
 	// hand ("Finish by hand").
-	const worthless = (why) => /^(Under \$[\d.,]+k? per nerve|Ledger says this loses money|No recipe in the Ledger|Ledger recipe not verified)/.test(why);
+	const worthless = (why) => /^(Under \$[\d.,]+k? PPN|Ledger says this loses money|No recipe in the Ledger|Ledger recipe not verified)/.test(why);
 	const whyLabel = (why) => (worthless(why) ? "Not worth it" : "Finish by hand");
 	// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
 	const won = (e) => e.result === "success" || e.result === "INQUIRED";
@@ -1042,7 +1042,7 @@
 					const unpriced = steps.find((s) => !materials.get(s.resourceId).priced);
 					if (unpriced) return skip("No market price for " + unpriced.item);
 					if (ppn <= 0) return skip("Ledger says this loses money.");
-					if (!merits && ppn < minPpn) return skip(`Under ${minK(minPpn)} per nerve (${usdK(ppn)})`);
+					if (!merits && ppn < minPpn) return skip(`Under ${minK(minPpn)} PPN (${usdK(ppn)})`);
 					// No nerve goes into a target the member cannot finish: every item the recipe uses up, and one of each tool. The
 					// evidence only while Torn may still ask for its Plant (Inquire, Breach or Plant offered): past that it is planted.
 					const short = steps.find((s) => {
@@ -1373,6 +1373,7 @@
 		noanswer: ["warn", () => "No answer from Torn yet — this target waits for it"],
 		late: ["ok", (a, i) => i.ok ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
 		closed: ["ok", () => "Closed another target's item list"],
+		unclosed: ["warn", () => "Close the item list by hand"],
 		moved: ["warn", () => "This target moved on — click again"],
 		docked: ["ok", () => "Bar back at the top — nothing pressed, click again"],
 		"other-tab": ["warn", () => "Another tab is pressing — click again"],
@@ -1386,7 +1387,7 @@
 
 	const Runner = {
 		// opened: { subID, sig }, the action (target and log state) whose picker the last press opened, while no other press
-		// came since; shut: { list, sig }, the item list the last press closed for that action, likewise.
+		// came since; shut: the rows whose item lists were open when the last press closed one, while presses found them so.
 		busy: false, subID: null, wait: null, opened: null, shut: null,
 		// One member press in, at most one click on Torn's page out (and so at most one game action), and only on exactly
 		// the target and crime action the panel promised (the main button names that action, so a press makes whichever of
@@ -1414,7 +1415,7 @@
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
 			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : null;
-			if (result !== "closed") this.shut = null;
+			if (result !== "closed" && result !== "unclosed") this.shut = null;
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
@@ -1482,10 +1483,12 @@
 				const list = await waitFor(() => { const all = qa(document, sel("itemSelector")).filter(closeOf); return step === "choose" ? all[all.length - 1] : all[0]; }, 1500);
 				const close = list && closeOf(list);
 				if (!close?.isConnected) return mismatch("another target's items");
-				// The list this action's last press closed is still open: its close does nothing (Torn's markup changed, say).
-				// Counted as a miss, so the target is left to the member rather than closing it for ever.
-				if (this.shut?.list === list && this.shut.sig === planned) miss("closed", "An item list won't close — close it by hand");
-				this.shut = { list, sig: planned };
+				// The same rows' lists still open as when the last press closed one (however Torn redrew them): that close did
+				// nothing (Torn's markup changed, say). Nothing is clicked and the member is asked to close it. No miss: the list is
+				// never this target's own (opening, its row's is closed; choosing, its own is the older).
+				const open = [...drawnRows()].filter(([, r]) => expanded(r)).map(([id]) => id).sort().join();
+				if (this.shut === open) return "unclosed";
+				this.shut = open;
 				close.click(); // closes Torn's item list: this press's one click, not a game action
 				return "closed";
 			}
@@ -1715,7 +1718,7 @@
 		else {
 			const a = recipe.actions, pay = recipe.payoutMax > recipe.payoutMin ? `${payout$(recipe.payoutMin)}–${payout$(recipe.payoutMax)}` : payout$(recipe.payoutMin);
 			if (d.scenarioName) out.push(`<p class="rrc-tip__name">${esc(recipe.scenarioName)}</p>`);
-			out.push(`<p class="rrc-tip__head">Per nerve <b${sums ? ` data-band="${bandOf(sums.ppn)}"` : ""}>${sums ? usdK(sums.ppn) : "—"}</b>${recipe.needsVerification ? '<span class="rrc-tip__badge">unconfirmed</span>' : ""}</p>`,
+			out.push(`<p class="rrc-tip__head">PPN <b${sums ? ` data-band="${bandOf(sums.ppn)}"` : ""}>${sums ? usdK(sums.ppn) : "—"}</b>${recipe.needsVerification ? '<span class="rrc-tip__badge">unconfirmed</span>' : ""}</p>`,
 				`<dl class="rrc-tip__stats">${[["Payout", pay], ["Cost", sums ? `~$${(sums.cost / 1e3).toFixed(1)}k` : "—"], ["Nerve", sums ? sums.nerve : "—"]]
 					.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`,
 				`<dl class="rrc-tip__steps">${[["Evidence", a.evidence], ["Place", a.place], ["Ignite", a.ignite?.length ? a.ignite : [{ resourceId: "lighter", qty: 1 }]],
@@ -1897,9 +1900,9 @@
 	let booted = false; // set by Boot; until then (and in the node suite) the bar stays out of the page
 	const CREST_FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&display=swap";
 	// [setting, its name in the settings sheet].
-	const ORDERS = [["stage", "Collect first"], ["profit", "Most profit first"], ["list", "Top to bottom"]];
+	const ORDERS = [["stage", "Collect first"], ["profit", "Most PPN first"], ["list", "Top to bottom"]];
 	// The bar's Goal menu: [setting, its name, what it does].
-	const GOALS = [["profit", "Profit", "Most profit per nerve, from Min PPN"], ["merits", "Merits", "Unique outcomes, Arsonal, least nerve"]];
+	const GOALS = [["profit", "Profit", "Highest PPN, from Min PPN"], ["merits", "Merits", "Unique outcomes, Arsonal, least nerve"]];
 	const FLASH_MS = 4000; // a press's problem shows in the band this long
 	const STRAY_MS = 1000; // a press landing where the main button was is the bar's this long after it moved or was pressed
 	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
@@ -2192,7 +2195,7 @@
 	// problems), and the gear's sheet. A finger's sizes (a phone's layout, or a touch screen): every control in the bar is 40
 	// px tall or more.
 	const TOUCH_CSS = `
-		.rrc .rrc-toggle, .rrc .rrc-bar--live .rrc-row { min-height: 40px; }
+		.rrc .rrc-toggle { min-height: 40px; }
 		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) li { min-height: 40px; }
 		.rrc .rrc-more__pop .rrc-mini { height: 40px; }
 		.rrc .rrc-bar--live :is(.rrc-goal__trigger, .rrc-gear) { min-width: 40px; height: 40px; }
@@ -2200,6 +2203,10 @@
 	`;
 	const BAR_CSS = `
 		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
+		/* While the bar is on the page the browser does not scroll it to keep Torn's rows still (scroll anchoring): when the band
+		   shrinks that would take the page above the docked place and move the main button under the member's mouse. Torn's
+		   list moves with the band instead. */
+		html:has(#rrc-bar) { overflow-anchor: none; }
 		/* Signed in, one line as wide as Torn's list (784 px on a desktop): the brand, the status pill, then the Goal menu, the
 		   main button and the gear. Under it the band, only while it has something to show. */
 		.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand status controls" "band band band"; grid-template-rows: 52px auto; column-gap: 12px; padding: 0 8px; }
@@ -2211,9 +2218,7 @@
 		.rrc .rrc-status[data-tone="wait"] { border-color: var(--rrc-line); color: var(--rrc-muted); }
 		/* The band (Attack Advisor's advice band): a lasting problem, a press's problem, the lists, then the advice, wrapping. */
 		.rrc .rrc-bar--live .rrc-band { min-height: 0; margin: 0 -8px; padding: 6px 8px; }
-		/* A line of the band is as tall as a list pill whatever it holds, so the band keeps its height as its words change (when
-		   it grows, Chrome keeps Torn's rows still under the pinned bar rather than moving them). */
-		.rrc .rrc-bar--live .rrc-row { gap: 6px 12px; min-height: 26px; }
+		.rrc .rrc-bar--live .rrc-row { gap: 6px 12px; }
 		.rrc :is(.rrc-state, .rrc-flash) { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: 12px; font-weight: 700; line-height: 1.3; color: var(--rrc-text); }
 		.rrc :is(.rrc-state, .rrc-flash) .rrc-icon { flex: none; color: var(--rrc-muted); }
 		.rrc .rrc-state[data-tone="warn"] .rrc-icon, .rrc .rrc-flash .rrc-icon { color: var(--rrc-close); }
@@ -2246,6 +2251,14 @@
 		.rrc .rrc-adv[data-level="alert"] { --rrc-level: var(--rrc-below); padding: 2px 8px; border: 1px solid var(--rrc-below); border-radius: 3px; background: color-mix(in srgb, var(--rrc-below) 18%, var(--rrc-sunken)); font-weight: 800; }
 		.rrc .rrc-adv[data-level="unknown"] { color: var(--rrc-muted); }
 		.rrc .rrc-adv b { font-weight: 700; }
+		/* The Merits notes: inline on a wide bar; on a narrow one a "Merits" pill opening them (the narrow layout below). */
+		@container rrc (min-width: 720px) {
+			.rrc .rrc-toggle--merits { display: none; }
+			.rrc .rrc-merits, .rrc .rrc-bar .rrc-merits__pop, .rrc .rrc-bar .rrc-merits__pop[hidden] { display: contents !important; }
+		}
+		.rrc .rrc-merits__pop .rrc-advice-list { flex-direction: column; align-items: stretch; gap: 0; }
+		.rrc .rrc-merits__pop .rrc-adv { min-height: 40px; }
+		.rrc .rrc-merits__pop:focus:not(:focus-visible) { outline: none; }
 		.rrc .rrc-bar--live .rrc-controls { gap: 6px; padding-bottom: 0; } /* Crest's narrow-desktop layout pads it for a row of its own */
 		.rrc .rrc-pick .rrc-trigger__text { flex: 1 1 auto; }
 		.rrc .rrc-goal .rrc-trigger__value { max-width: none; }
@@ -2286,7 +2299,14 @@
 			.rrc .rrc-bar--live .rrc-go { grid-area: go; width: auto; margin-bottom: 8px; }
 			.rrc .rrc-bar--live .rrc-more { position: static; }
 			.rrc .rrc-bar--live .rrc-pop { top: calc(100% - 4px); left: 0; right: 0; width: auto; min-width: 0; max-width: none; }
-			.rrc .rrc-bar--live .rrc-advice-list { flex: 1 1 100%; }
+			/* The band's pills and advice on one line that scrolls sideways (alerts first), so the pinned bar stays short; a
+			   problem keeps a line of its own above it, whole. */
+			.rrc .rrc-bar--live .rrc-row { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+			.rrc .rrc-bar--live .rrc-row::-webkit-scrollbar { display: none; }
+			.rrc .rrc-bar--live :is(.rrc-more, .rrc-merits, .rrc-row > .rrc-advice-list) { display: contents; }
+			.rrc .rrc-bar--live .rrc-row > * , .rrc .rrc-bar--live .rrc-row .rrc-adv { flex: none; white-space: nowrap; }
+			.rrc .rrc-bar--live .rrc-row .rrc-adv[data-level="alert"] { order: -1; }
+			.rrc .rrc-merits__pop { padding: 4px 10px; }
 			.rrc .rrc-goal__trigger { width: 40px; padding: 0; justify-content: center; }
 			.rrc .rrc-goal__trigger :is(.rrc-trigger__text, .rrc-trigger__chev) { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 			.rrc .rrc-goal__icon { display: flex; color: var(--rrc-muted); }
@@ -2314,7 +2334,9 @@
 		.rrc .rrc-ppn { display: block; width: 100%; max-width: 160px; height: 32px; padding: 0 12px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-surface); color: var(--rrc-text); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; box-shadow: none; }
 		.rrc .rrc-ppn:hover { border-color: color-mix(in srgb, var(--rrc-accent) 55%, transparent); }
 		.rrc .rrc-ppn:focus-visible { border-color: var(--rrc-accent); }
-		.rrc .rrc-ppn[data-bad="1"] { border-color: var(--rrc-below); }
+		.rrc .rrc-ppn[aria-invalid="true"] { border-color: var(--rrc-below); }
+		.rrc .rrc-ppn__msg { font-size: 12px; font-weight: 600; color: var(--rrc-below); }
+		.rrc .rrc-ppn__msg:empty { display: none; }
 		@media (pointer: coarse) { .rrc .rrc-ppn { height: 40px; font-size: 16px; } }
 		.rrc .rrc-listen { font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--rrc-close); }
 		/* The sheet's copy of the latest result (Copy log's too). */
@@ -2366,7 +2388,7 @@
 					// Keyboard users keep their place: on the button they press over and over, in the Goal menu or in the pop-over.
 					const f = box.contains(document.activeElement) ? document.activeElement : null;
 					const keep = f && (f.matches(".rrc-goal input") ? `.rrc-goal input[value="${f.value}"]` : f.matches(".rrc-park") ? `.rrc-park[data-i="${f.dataset.i}"]` :
-						f.matches(".rrc-more__pop") ? "#" + f.id : [".rrc-go", ".rrc-goal__trigger", ".rrc-toggle--park", ".rrc-toggle--hand", ".rrc-toggle--left"].find((s) => f.matches(s)));
+						f.matches(".rrc-more__pop, .rrc-merits__pop") ? "#" + f.id : [".rrc-go", ".rrc-goal__trigger", ".rrc-toggle--park", ".rrc-toggle--hand", ".rrc-toggle--left", ".rrc-toggle--merits"].find((s) => f.matches(s)));
 					const go = q(box, ".rrc-go");
 					box.innerHTML = this.html = html;
 					// The main button stays the same element across redraws: the new one's text and step move onto it.
@@ -2501,7 +2523,7 @@
 						this.clickOwed = true;
 						return safe("press", () => this.press(b));
 					}
-					// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses the key field).
+					// Some TornPDA webviews drop the click: the gear opens on mousedown too (a second open only focuses its title).
 					if (!e.target.closest?.(".rrc-gear")) return;
 					e.preventDefault();
 					Runner.opened = null; // as onClick does for every button but the presses
@@ -2539,8 +2561,10 @@
 				`<div class="rrc-band"><p class="rrc-gate" role="status"><span class="rrc-gate__icon">${icon(GATE_ICON[state], 16)}</span><span>${esc(text)}</span></p></div></section>`;
 		},
 		// The member's three lists, from a plan: Your call (parked steps, the member's to time), Finish by hand and Not worth it
-		// (the targets the button leaves, split by why).
-		lists(p) { return { park: p.parked, hand: p.left.filter((x) => !worthless(x.why)), left: p.left.filter((x) => worthless(x.why)) }; },
+		// (the targets the button leaves, split by why); and the Arsonal checklist behind the Merits pill on a narrow bar.
+		lists(p) {
+			return { park: p.parked, hand: p.left.filter((x) => !worthless(x.why)), left: p.left.filter((x) => worthless(x.why)), merits: goal() === "merits" ? p.merits.arsonal : [] };
+		},
 		// Signed in, on one line: the brand, the status pill, the Goal menu, the main button and the gear. Under it the band,
 		// while it has something to show: a lasting problem, a press's problem (a while: flash), the lists (each a pill that
 		// opens its own list), fire advice for the member's own steps, the Merits notes and a nerve note. Reads state only, so
@@ -2594,22 +2618,27 @@
 					x.why + (now ? " — press it in Your call" : "")];
 			});
 			if (calm.length > 1) advice.push(["ok", "fire", `${calm.length} fires: nothing needed`, calm.map((x) => `${fire(x)}: ${x.why}`).join("; ")]);
-			// Merits: the Arsonal checklist (items seen used in this browser), the items no recipe uses, Cooking With Gas.
-			const ar = p.merits.arsonal;
-			if (g === "merits" && ar.length) {
+			// Merits: the Arsonal checklist (items seen used in this browser), the items no recipe uses, Cooking With Gas. Inline on
+			// a wide bar; on a narrow one behind a "Merits" pill (its pop-over, as the lists'), so the pinned bar stays short.
+			const ar = L.merits, seen = ar.filter((i) => i.used).length, notes = [];
+			if (ar.length) {
 				const hand = ar.filter((i) => i.byHand && !i.used).map((i) => i.name), cooking = p.merits.cooking.map((c) => named(c.subID).building);
-				advice.push(["merit", "star", `Arsonal ${ar.filter((i) => i.used).length}/${ar.length} seen`, "Arsonal: use every arson item. Not seen used here yet: " + (ar.filter((i) => !i.used).map((i) => i.name).join(", ") || "none")]);
-				if (hand.length) advice.push(["merit", "star", `Use by hand: ${esc(hand.join(" · "))}`, "No recipe uses these: use each one yourself for Arsonal"]);
-				if (cooking.length) advice.push(["merit", "fire", `Cooking With Gas: ${esc(cooking.join(" · "))}`, "Destroy a 5-area building in under 30 seconds (Thermite helps): yours to do by hand"]);
+				notes.push(["merit", "star", `Arsonal ${seen}/${ar.length} seen`, "Arsonal: use every arson item. Not seen used here yet: " + (ar.filter((i) => !i.used).map((i) => i.name).join(", ") || "none")]);
+				if (hand.length) notes.push(["merit", "star", `Use by hand: ${esc(hand.join(" · "))}`, "No recipe uses these: use each one yourself for Arsonal"]);
+				if (cooking.length) notes.push(["merit", "fire", `Cooking With Gas: ${esc(cooking.join(" · "))}`, "Destroy a 5-area building in under 30 seconds (Thermite helps): yours to do by hand"]);
 			}
+			const merits = notes.length ? `<div class="rrc-merits"><button type="button" class="rrc-toggle rrc-toggle--merits" aria-controls="rrc-pop-merits" aria-expanded="${this.open === "merits"}">` +
+				`<span class="rrc-label">Merits</span><span class="rrc-value"><b>${seen}/${ar.length}</b></span></button><div class="rrc-pop rrc-merits__pop" id="rrc-pop-merits" role="group" ` +
+				`aria-label="Merits" tabindex="-1"${this.open === "merits" ? "" : " hidden"}><ul class="rrc-advice-list">${notes.map(adv).join("")}</ul></div></div>` : "";
 			// Nerve: not read (no limit), or what the next start needs (what started jobs owe, plus its whole job).
 			if (p.data === "ok" && !nerve.known) advice.push(["unknown", "info", "Nerve unknown — jobs start without a nerve check", "Torn's nerve bar could not be read on this page"]);
 			else if (short.length) advice.push(["caution", "timer", `Nerve ${nerve.current}/${nerve.max} · next start needs ${nerve.owed + Math.min(...short.map((w) => w.needs))}`,
 				`Started jobs still need ${nerve.owed} nerve; ${short.length} not started wait for more`]);
 			const f = this.flash, tone = f ? ` data-tone="${f.tone}"` : "";
+			// A problem has a line of its own, whole; the pills and advice share the next (on a narrow bar one line, sideways).
+			const row = more + merits + (advice.length ? `<ul class="rrc-advice-list" aria-label="Advice">${advice.map(adv).join("")}</ul>` : "");
 			const items = (state ? `<p class="rrc-state" role="status" data-tone="${state[0] === "warn" ? "warn" : ""}" title="${esc(state[2])}">${icon(state[0], 14)}<span>${state[1]}</span></p>` : "") +
-				(f ? `<p class="rrc-flash" data-tone="${f.tone}">${icon("warn", 14)}<span>${esc(f.text)}</span></p>` : "") + more +
-				(advice.length ? `<ul class="rrc-advice-list" aria-label="Advice">${advice.map(adv).join("")}</ul>` : "");
+				(f ? `<p class="rrc-flash" data-tone="${f.tone}">${icon("warn", 14)}<span>${esc(f.text)}</span></p>` : "") + (row ? `<div class="rrc-row">${row}</div>` : "");
 			// Goal: Attack Advisor's trigger and radio pop-up, open while goalOpen (so a redraw keeps it as it was).
 			const picker = `<div class="rrc-pick rrc-goal"><span class="rrc-vh" id="rrc-goal-label">Goal</span>` +
 				`<button type="button" class="rrc-trigger rrc-goal__trigger" aria-controls="rrc-goal-pop" aria-expanded="${this.goalOpen}" aria-labelledby="rrc-goal-label rrc-goal-value">` +
@@ -2630,19 +2659,19 @@
 				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span><span class="rrc-go__meta">${dots}${esc(meta)}</span></span></button>` :
 				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled${tone}><span class="rrc-go__text"><span class="rrc-go__verb">Waiting</span><span class="rrc-go__meta">Nothing to click right now</span></span></button>`;
 			return `<section class="rrc-bar rrc-bar--live" aria-label="RR Crimes">${BRAND}${this.pill(pill)}<div class="rrc-controls">${picker}${go}${GEAR}</div>` +
-				(items ? `<div class="rrc-band"><div class="rrc-row">${items}</div></div>` : "") + `<p class="rrc-vh" role="status">${f ? esc(f.text) : ""}</p></section>`;
+				(items ? `<div class="rrc-band">${items}</div>` : "") + `<p class="rrc-vh" role="status">${f ? esc(f.text) : ""}</p></section>`;
 		},
 		// The gear's sheet (OC Autopilot's settings panel): one titled section per subject, each with a line on what it does,
-		// then the version. Opening it again only puts the cursor back in the key field.
+		// then the version. Opening it again only puts the focus back on its title.
 		openSettings() {
-			if (this.sheet?.isConnected) return q(this.sheet, ".rrc-key__input").focus();
+			if (this.sheet?.isConnected) return q(this.sheet, "#rrc-settings-title").focus();
 			const section = (id, title, about, html) => `<section class="rrc-panel__section" aria-labelledby="rrc-set-${id}"><div class="rrc-panel__intro">` +
 				`<h3 class="rrc-panel__heading" id="rrc-set-${id}">${title}</h3><p class="rrc-panel__about">${esc(about)}</p></div>${html}</section>`;
 			const sheet = el("div", "rrc rrc-overlay", `<section class="rrc-panel" role="dialog" aria-modal="true" aria-labelledby="rrc-settings-title">` +
 				`<header class="rrc-panel__head"><div class="rrc-panel__crest">${skull(32)}<span class="rrc-panel__titles"><span class="rrc-panel__eyebrow">Ruthless Reborn</span>` +
-				`<h2 class="rrc-panel__title" id="rrc-settings-title">RR Crimes settings</h2></span></div><button type="button" class="rrc-btn rrc-btn--icon rrc-close" aria-label="Close settings">${icon("close", 16)}</button></header>` +
+				`<h2 class="rrc-panel__title" id="rrc-settings-title" tabindex="-1">RR Crimes settings</h2></span></div><button type="button" class="rrc-btn rrc-btn--icon rrc-close" aria-label="Close settings">${icon("close", 16)}</button></header>` +
 				`<div class="rrc-panel__body">${section("ppn", "Min PPN", "The least profit per nerve (PPN) a job must make for the button to start it, with the goal on Profit. Merits ignores it. $5,000 until you set it.",
-					`<div class="rrc-money"><span class="rrc-money__sign" aria-hidden="true">$</span><input type="number" class="rrc-ppn" id="rrc-min-ppn" min="0" step="100" inputmode="numeric" value="${minPpn()}" aria-labelledby="rrc-set-ppn"></div>`)}` +
+					`<div class="rrc-money"><span class="rrc-money__sign" aria-hidden="true">$</span><input type="number" class="rrc-ppn" id="rrc-min-ppn" min="0" step="100" inputmode="numeric" value="${minPpn()}" aria-labelledby="rrc-set-ppn" aria-describedby="rrc-ppn-msg" aria-invalid="false"></div><p class="rrc-ppn__msg" id="rrc-ppn-msg" role="status"></p>`)}` +
 				section("order", "Order", "Which target the main button works first, after the jobs already started.",
 					`<div class="rrc-choices" role="radiogroup" aria-labelledby="rrc-set-order">${ORDERS.map(([v, label]) => `<label class="rrc-choice">` +
 						`<input type="radio" name="rrc-order-set" value="${v}"><span class="rrc-choice__name">${label}</span>${icon("check", 16, "rrc-choice__check")}</label>`).join("")}</div>`) +
@@ -2671,7 +2700,7 @@
 			this.sheet = sheet;
 			this.drawSheet();
 			this.line();
-			q(sheet, ".rrc-key__input").focus();
+			q(sheet, "#rrc-settings-title").focus(); // its title, not a field: no phone keyboard pops up
 		},
 		onEsc: (e) => { if (e.key === "Escape") Panel.closeSettings(); },
 		closeSettings() {
@@ -2692,7 +2721,7 @@
 			for (const r of qa(this.sheet, "[data-under]")) r.hidden = !d[r.dataset.under];
 			const o = order(), ppn = q(this.sheet, ".rrc-ppn");
 			for (const i of qa(this.sheet, '[name="rrc-order-set"]')) i.checked = i.value === o;
-			if (ppn !== document.activeElement && !ppn.hasAttribute("data-bad") && ppn.value !== String(minPpn())) ppn.value = String(minPpn());
+			if (ppn !== document.activeElement && ppn.getAttribute("aria-invalid") !== "true" && ppn.value !== String(minPpn())) ppn.value = String(minPpn());
 			// Torn's list unread: the whole note (how it listens, which part failed), which the bar shortens.
 			const listen = q(this.sheet, ".rrc-listen"), lost = this.plan?.data === "no-list" && nowMs() >= listDue ? listLost() : "";
 			if (listen.textContent !== lost) listen.textContent = lost;
@@ -2729,7 +2758,8 @@
 		pickMinPpn(input) {
 			const v = input.value.trim() === "" ? NaN : Number(input.value);
 			const ok = Number.isFinite(v) && v >= 0;
-			if (ok) input.removeAttribute("data-bad"); else input.setAttribute("data-bad", "1");
+			input.setAttribute("aria-invalid", String(!ok));
+			q(this.sheet, ".rrc-ppn__msg").textContent = ok ? "" : "Enter a dollar amount of 0 or more.";
 			if (!ok || String(v) === storeGet(MIN_PPN_STORAGE)) return;
 			storeSet(MIN_PPN_STORAGE, String(v));
 			Runner.opened = null;
@@ -2847,7 +2877,7 @@
 			// open through a parked step's own clicks on Torn's page (not the member's), for that step's next press.
 			document.addEventListener("click", (e) => {
 				if (Panel.goalOpen && !e.target.closest?.(".rrc-goal")) { Panel.goalOpen = false; Panel.refresh(); }
-				if (Panel.open && e.isTrusted && !e.target.closest?.(".rrc-more")) { Panel.open = false; Panel.refresh(); }
+				if (Panel.open && e.isTrusted && !e.target.closest?.(".rrc-more, .rrc-merits")) { Panel.open = false; Panel.refresh(); }
 			});
 			document.addEventListener("keydown", (e) => {
 				if (e.key !== "Escape") return;
