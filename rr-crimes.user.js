@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RR Crimes
 // @namespace    txm.private.rr-crimes
-// @version      1.2.2
+// @version      1.3.0
 // @author       TXM [1712536]
 // @description  One-button crime helper for Ruthless Reborn: Arson first
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/feat/rr-crimes/rr-crimes.user.js
@@ -34,7 +34,7 @@
 	PAGE.__rrCrimes = true;
 	if (root) root.dataset.rrCrimes = "1";
 
-	const VERSION = "1.2.2";
+	const VERSION = "1.3.0";
 	const AUTH_API = "https://rr-script-auth.deathapostle1.workers.dev";
 	const RECIPES_URL = "https://balaclava.app/arsonists-ledger/scenarios.json";
 	const MATERIALS_URL = AUTH_API + "/v1/crimes/arson/materials";
