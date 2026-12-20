@@ -808,8 +808,8 @@
 	const NEVER = "Torn's answer never came — finish this target by hand";
 	// Torn's nerve for each action (its availableActions): Inquire 0, Breach 3, Plant, Place, Ignite, Stoke and Dampen 5, Collect 2.
 	const NERVE = { [ACTION.inquire]: 0, [ACTION.breach]: 3, [ACTION.plant]: 5, [ACTION.place]: 5, [ACTION.ignite]: 5, [ACTION.stoke]: 5, [ACTION.dampen]: 5, [ACTION.collect]: 2 };
-	// Min PPN as a reason names it: $5k, $5.2k.
-	const minK = (n) => "$" + +(n / 1000).toFixed(2) + "k";
+	// Min PPN as a reason names it, never rounded: $5k, $5.2k, $999, $5,050.
+	const minK = (n) => (n % 100 === 0 ? "$" + n / 1000 + "k" : "$" + n.toLocaleString("en-US"));
 	// Fire advice: a dampen aims this many points under the limit, pressed once damage is this many seconds from it (two of
 	// Torn's readings, so the next list still finds it in time).
 	const FIRE_MARGIN = 3, FIRE_AHEAD_S = 10;
@@ -820,7 +820,7 @@
 	const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
 	// The project lead's "Not worth it" is the profit reasons a target is left for; every other reason needs the member's
 	// hand ("Finish by hand").
-	const worthless = (why) => /^(Under \$[\d.]+k per nerve|Ledger says this loses money|No recipe in the Ledger|Ledger recipe not verified)/.test(why);
+	const worthless = (why) => /^(Under \$[\d.,]+k? per nerve|Ledger says this loses money|No recipe in the Ledger|Ledger recipe not verified)/.test(why);
 	const whyLabel = (why) => (worthless(why) ? "Not worth it" : "Finish by hand");
 	// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
 	const won = (e) => e.result === "success" || e.result === "INQUIRED";
@@ -889,17 +889,21 @@
 			return m ? { min: Number(m[1]), max: Number(m[2]) } : {};
 		},
 		// Advice on a parked Stoke or Dampen, for the member to press (the button never does), or null with no fire reading.
-		// From Torn's readings (flamesPrefetch: up to 3, 5 s apart, in Torn's seconds; now is Torn's clock): damage rises at
-		// the readings' rate until it meets the areas' average intensity, which falls 0.2 a second, so the fire is heading
-		// for `predicted` (Emforus' rules, checked against one recorded fire: advice only). A stoke is needed when that is
-		// under the minimum, once the momentum has settled; a dampen when it reaches the limit less FIRE_MARGIN, pressed once
-		// damage is FIRE_AHEAD_S from it. Responders at level 3 of 5, or on scene: a press risks arrest.
+		// From Torn's readings (flamesPrefetch: up to 3, 5 s apart, in Torn's seconds; now is Torn's clock; cur is the reading
+		// for now, the later ones Torn's forecast): damage rises at the readings' rate until it meets the areas' average
+		// intensity, which falls 0.2 a second, so the fire is heading for `predicted` (Emforus' rules, checked against one
+		// recorded fire: advice only). Wait while responders are on scene or at level 3 of 5 (arrest), or the fire is red
+		// (a critical failure), now or at the next reading. A dampen when the prediction reaches the limit less FIRE_MARGIN,
+		// pressed once damage is FIRE_AHEAD_S from it. A stoke once the momentum has settled now: under the minimum, or on a
+		// job that pays by its damage (insurance, or no requirement); never towards a limit.
 		fireAdvice(t, kind, now) {
 			const r = t.flames || [];
 			if (!r.length) return null;
 			const first = r[0], last = r[r.length - 1], cur = r.filter((x) => x.time <= now).pop() || first;
-			if (last.stopped) return { advice: "Not needed", why: "The fire is out", predicted: last.damage };
-			if (cur.firefightersInProgress || cur.enrouteLevel >= 3) return { advice: "Wait (responders)", why: "Responders are close: a press risks arrest", predicted: null };
+			if (cur.stopped) return { advice: "Not needed", why: "The fire is out", predicted: cur.damage };
+			const near = [cur, ...r.filter((x) => x.time > cur.time && x.time <= now + 5)];
+			if (near.some((x) => x.firefightersInProgress || x.enrouteLevel >= 3)) return { advice: "Wait (responders)", why: "Responders are close: a press risks arrest", predicted: null };
+			if (near.some((x) => x.averageIntensity === "red")) return { advice: "Wait (red fire)", why: "The fire is red: a press risks a critical failure", predicted: null };
 			const rate = last.time > first.time ? Math.max(0, (last.damage - first.damage) / (last.time - first.time)) : 0;
 			const heat = last.areas.reduce((n, a) => n + (a.i || 0), 0) / (last.areas.length || 1);
 			const predicted = Math.min(100, last.damage + (heat > last.damage && rate > 0 ? rate * (heat - last.damage) / (rate + 0.2) : 0));
@@ -911,8 +915,10 @@
 				if (predicted < top) return say("Not needed", `${heading}, under ${max}%`);
 				return soon >= top ? say("Dampen now", `${heading}, over ${top}%`) : say("Not needed", `Not yet: dampen at about ${top}%`);
 			}
-			if (min === undefined) return say("Not needed", "No damage minimum");
-			if (last.areas.some((a) => a.momentum > 0)) return say("Not needed", "Still growing: check again when it settles");
+			if (min === undefined && max !== undefined) return say("Not needed", `A stoke risks passing ${max}%`);
+			if (cur.areas.some((a) => a.momentum > 0)) return say("Not needed", "Still growing: check again when it settles");
+			if (max !== undefined && predicted >= max - FIRE_MARGIN) return say("Not needed", `${heading}: a stoke risks passing ${max}%`);
+			if (min === undefined) return predicted < 100 ? say("Stoke now", `${heading}; it pays by its damage`) : say("Not needed", "Full damage");
 			return predicted < Math.min(100, min + FIRE_MARGIN) ? say("Stoke now", `${heading}, needs over ${min}%`) : say("Not needed", `${heading}, over ${min}%`);
 		},
 		// The Arsonal checklist: each of the 15 items, whether this browser has seen it used (seen: Torn item ids), and
@@ -938,12 +944,14 @@
 		//   fresh: [subID] past Inquire, not seen inquired here, nothing placed (for planNow to note);
 		//   data: "ok" | "no-recipes" | "no-prices"; goal: "profit" | "merits";
 		//   nerve: { known, current, max, owed }: owed is what the started jobs still need, their Collect included;
-		//   fire: [{ subID, kind, advice, why, predicted }] for each parked step with readings (Arson.fireAdvice);
+		//   fire: [{ subID, kind, advice, why, predicted }] for each parked step with readings (Arson.fireAdvice; advice
+		//   "Stoke now" | "Dampen now" | "Not needed" | "Wait (responders)" | "Wait (red fire)");
 		//   merits: { arsonal: [{ id, name, used, byHand }] (Arson.arsonal), cooking: [{ subID }] (Cooking With Gas: a 5-area
 		//   target not started while the member holds Thermite; a note only, never queued) }.
-		// Starting a job (its first nerve, or the Inquire before it) needs Min PPN (Profit) and stock, and nerve: what is owed
-		// plus its whole job. The jobs that fit are filled best first (Profit: profit per nerve; Merits: its order below), and
-		// one that does not fit never holds back the next. Started jobs always finish.
+		// Starting a job (its first nerve, or the Inquire before it) needs Min PPN (Profit), the items it uses up after what
+		// started jobs still need, and nerve: what is owed plus its whole job. The jobs that fit are filled best first
+		// (Profit: profit per nerve; Merits: its order below), and one that does not fit never holds back the next. Started
+		// jobs always finish, and owe their nerve and items even when they are left to the member.
 		// Press order: started jobs first, a stoke or dampen whose responders come soonest first; then (Merits, for jobs not
 		// started) unique outcomes, then an item not yet seen used (Arsonal), then the least nerve (Hotshot); then the order
 		// setting; then a row already drawn; then Torn's order.
@@ -952,6 +960,7 @@
 			const burning = [], left = [], waiting = [], rows = [], fresh = [], fires = [], cooking = [];
 			const merits = goal === "merits", seen = new Set(used), tornNow = (now - TornData.offset) / 1000;
 			const remain = new Map(); // a started job's nerve still to spend, by subID
+			const kept = new Map(); // Torn item id → how many started jobs (and jobs let start) still use up
 			let index = 0;
 			// How many of an item the member can use: none when Torn lists none, marks it locked, or marks it out of fuel
 			// (hasAmmo false: a Flamethrower with no fuel, its picker cell disabled).
@@ -972,13 +981,13 @@
 				// Started: a nerve-costing action worked here. Its whole job's figures, as the pill and the pop-up show them.
 				const started = entries.some((e) => e.crimeID !== ACTION.inquire && won(e));
 				const sums = recipe && data === "ok" ? Arson.sumsFor(t, recipe, entries) : null, ppn = sums ? sums.ppn : 0;
-				let unseenItem = false; // (Merits) its recipe uses an Arsonal item not yet seen used
+				let unseenItem = false, uses = []; // (Merits) an Arsonal item not yet seen used; the steps that use up an item
 				// A try that failed is pressed again, marked as a retry. A stoke or dampen meets its responders when its building's
 				// response time has run from the Ignite (the Ledger's times; the longest when unknown).
 				const act = (rank, kind, crimeID, nerve, verb, more) => {
 					const retry = !!last && last.crimeID === crimeID && !won(last);
 					const lit = (kind === "stoke" || kind === "dampen") && entries.filter((e) => e.crimeID === ACTION.ignite && won(e)).pop();
-					rows.push({ rank, ppn, at, started: started || rank === 0, need: sums ? sums.nerve : 0, unique: t.secrets > 0, newItem: unseenItem,
+					rows.push({ rank, ppn, at, started: started || rank === 0, need: sums ? sums.nerve : 0, uses, unique: t.secrets > 0, newItem: unseenItem,
 						burn: lit ? lit.at + (BUILDINGS[t.building]?.[0] > 0 ? BUILDINGS[t.building][0] : 480) * 1000 : Infinity,
 						action: { subID, kind, crimeID, itemID: null, item: null, verb: (retry ? "Retry: " : "") + verb, sub: "", nerve, retry, ...more } });
 				};
@@ -991,6 +1000,9 @@
 				if (t.failReason && !t.actions.length) return act(0, "dismiss", ACTION.prepare, 0, "Dismiss", { sub: t.failReason });
 				if (collect) { remain.set(subID, collect.nerve); return act(0, "collect", collect.crimeID, collect.nerve, "Collect"); }
 				if (t.failReason) return later(); // no item goes into a failed job
+				// A job Torn shows as started (a success logged here, a fire, or Ignite offered) owes at least its Collect, and its
+				// Ignite while that is still to press, even when it is left to the member below (they may finish it by hand).
+				if (started || fire || offered(ACTION.ignite)) remain.set(subID, NERVE[ACTION.collect] + (!fire && offered(ACTION.ignite) ? NERVE[ACTION.ignite] : 0));
 				// Once off recipe, always (planNow's note): a later Place here would make Torn's data look whole again, with the
 				// count wrong.
 				if (entries.some((e) => e.result === "off")) return skip("Off recipe — finish by hand");
@@ -1014,8 +1026,16 @@
 				const steps = Arson.recipeSteps(recipe);
 				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
 				unseenItem = steps.some((s) => ARSONAL.includes(s.resourceId) && !seen.has(materials.get(s.resourceId).tornId));
-				// A started job owes its whole job less the nerve its log shows spent, at least its Collect.
-				if (started) remain.set(subID, Math.max(NERVE[ACTION.collect], sums.nerve - entries.reduce((n, e) => n + (won(e) && NERVE[e.crimeID] || 0), 0)));
+				// A started job owes its whole job less the nerve its log shows spent, at least its Collect, and keeps the items its
+				// steps still to press use up (its evidence while Torn may still ask for the Plant).
+				if (started) {
+					remain.set(subID, Math.max(NERVE[ACTION.collect], sums.nerve - entries.reduce((n, e) => n + (won(e) && NERVE[e.crimeID] || 0), 0)));
+					const stepsDone = entries.filter((e) => won(e) && STEP_KINDS.some((k) => ACTION[k] === e.crimeID)).length;
+					for (const x of [...steps.filter((y) => y.kind !== "evidence").slice(stepsDone), ...(breach || plant ? steps.filter((y) => y.kind === "evidence") : [])]) {
+						const m = materials.get(x.resourceId);
+						if (!m.isTool) kept.set(m.tornId, (kept.get(m.tornId) || 0) + 1);
+					}
+				}
 				// Price, Min PPN (Profit; Merits goes by nerve instead, never at a loss) and stock decide only whether to start:
 				// before Inquire and again before the first action that costs nerve. A started target is finished whatever they say now.
 				if (!started) {
@@ -1031,6 +1051,7 @@
 						return stock(m.tornId) < (m.isTool ? 1 : steps.filter((x) => x.resourceId === s.resourceId).length);
 					});
 					if (short) return skip(out(short));
+					uses = steps.filter((x) => !(x.kind === "evidence" && !inquire && !breach && !plant) && !materials.get(x.resourceId).isTool);
 				}
 				if (inquire) return act(2, "inquire", inquire.crimeID, inquire.nerve, "Inquire");
 				if (breach) return act(1, "breach", breach.crimeID, breach.nerve, "Breach");
@@ -1062,17 +1083,22 @@
 				const advice = s.park && Arson.fireAdvice(t, s.kind, tornNow);
 				if (advice) fires.push({ subID, kind: s.kind, ...advice });
 			});
-			// What the started jobs still need (a target left to the member is not counted).
-			const gone = new Set(left.map((l) => l.subID)), owed = [...remain].reduce((n, [id, r]) => n + (gone.has(id) ? 0 : r), 0);
+			// What the started jobs still need, those left to the member included.
+			const owed = [...remain.values()].reduce((n, r) => n + r, 0);
 			const byOrder = (a, b) => order === "stage" ? cmp(a.rank, b.rank) : order === "profit" ? cmp(b.ppn, a.ppn) : order === "list" ? cmp(a.at, b.at) : 0;
 			const byMerit = (a, b) => cmp(b.unique, a.unique) || cmp(b.newItem, a.newItem) || cmp(a.need, b.need);
 			const tie = (a, b) => cmp(drawn.has(b.action.subID), drawn.has(a.action.subID)) || cmp(a.at, b.at);
-			// The nerve budget: jobs not started, best first, each only if its whole job fits what is left.
+			// Starting: jobs not started, best first. Each needs the items it uses up beyond what other jobs keep (else it is
+			// left, out of that item), then its whole job's nerve within what is left (else it waits); a job let start keeps both.
 			let free = nerve && Number.isFinite(nerve.current) ? nerve.current - owed : Infinity;
-			const short = new Set();
+			const short = new Set(), idOf = (x) => materials.get(x.resourceId).tornId;
 			for (const r of rows.filter((x) => !x.started).sort((a, b) => (merits ? byMerit(a, b) : cmp(b.ppn, a.ppn)) || tie(a, b))) {
-				if (r.need <= free) free -= r.need;
-				else { short.add(r); waiting.push({ subID: r.action.subID, needs: r.need }); }
+				const count = new Map();
+				for (const x of r.uses) count.set(idOf(x), (count.get(idOf(x)) || 0) + 1);
+				const lack = r.uses.find((x) => stock(idOf(x)) - (kept.get(idOf(x)) || 0) < count.get(idOf(x)));
+				if (lack) { short.add(r); left.push({ subID: r.action.subID, why: out(lack) + " — kept for another job" }); }
+				else if (r.need > free) { short.add(r); waiting.push({ subID: r.action.subID, needs: r.need }); }
+				else { free -= r.need; for (const [id, n] of count) kept.set(id, (kept.get(id) || 0) + n); }
 			}
 			const live = rows.filter((r) => r.rank !== 3 && !short.has(r))
 				.sort((a, b) => cmp(b.started, a.started) || cmp(a.burn, b.burn) || (merits && !a.started && byMerit(a, b)) || byOrder(a, b) || tie(a, b));
@@ -1162,13 +1188,28 @@
 		wakeAt = monoNow() + ms;
 		wakeTimer = setTimeout(() => { wakeTimer = 0; Panel.refresh(); }, ms);
 	};
+	// The member's nerve for planning. Torn's replies carry no nerve and its sidebar catches up on its own time, so the
+	// nerve of replies logged since the bar last changed, in the last NERVE_LAG_MS, is taken off the bar's value (never
+	// added). The bar's change is dated to the look before it was seen, so a reply logged between counts (one logged in
+	// the same millisecond counts too: the safe side).
+	const NERVE_LAG_MS = 3000;
+	let bar = null; // { current, since, looked }
+	function nerveNow() {
+		const read = readNerve(), now = Date.now();
+		if (!read) { bar = null; return null; }
+		if (bar?.current !== read.current) bar = { current: read.current, since: bar ? bar.looked : now };
+		bar.looked = now;
+		let spent = 0;
+		for (const subID of TornData.targets.keys()) for (const e of ActionLog.get(subID)) if (e.at >= bar.since && now - e.at < NERVE_LAG_MS) spent += NERVE[e.crimeID] || 0;
+		return { current: Math.max(0, read.current - spent), max: read.max };
+	}
 	function planNow() {
 		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], fresh: [], data, goal: goal(),
 			nerve: { known: false, current: null, max: null, owed: 0 }, fire: [], merits: { arsonal: [], cooking: [] } });
 		if (!listSeen) return none("no-list");
 		if (TornData.empty) return none("no-targets");
 		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items,
-			order: order(), goal: goal(), minPpn: minPpn(), nerve: readNerve(), now: Date.now() });
+			order: order(), goal: goal(), minPpn: minPpn(), nerve: nerveNow(), now: Date.now() });
 		// Seen here with nothing placed: noted once in its log, as its Inquire would be, so its own Places from now on are
 		// counted (Torn then offers Ignite) and not taken for ones made elsewhere. Never a reply: a pending note still waits.
 		for (const subID of p.fresh) ActionLog.add(subID, "fresh", { crimeID: null, itemID: null, at: Date.now(), result: "fresh", damage: null });
