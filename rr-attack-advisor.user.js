@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         RR Attack Advisor
 // @namespace    txm.fastattack
-// @version      4.3.1
-// @description  Attack Page QOL Changes & RR War Condition Integration
+// @version      4.3.2
+// @description  Attack page QOL changes & RR war condition integration
 // @author       TXM [1712536]
 // @updateURL    https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/main/rr-attack-advisor.user.js
 // @downloadURL  https://raw.githubusercontent.com/deathapostle-1/Ruthless-Reborn/main/rr-attack-advisor.user.js
@@ -57,7 +57,7 @@
 
     const COMPACT_WIDTH = 1000;                             // Torn drops to the single-panel layout at/below this
 
-    const VERSION = '4.3.1';                                // keep in step with @version above
+    const VERSION = '4.3.2';                                // keep in step with @version above
 
     // Cross-origin auth traffic uses GM_xmlhttpRequest or TornPDA's native bridge.
     const TORN_API = 'https://api.torn.com/v2';
@@ -1059,7 +1059,7 @@
         if (state === 'nokey') return 'Add your Torn API key to start';
         if (state === 'denied') return 'Access restricted to Ruthless Reborn members';
         const hold = Hold.state === 'warn' ? notEnforcedText() : Hold.state === 'hold' ? HOLD_TEXT
-            : Hold.remembered ? 'Start Fight blocked: ' + Hold.remembered : '';
+            : Hold.remembered ? 'Start fight blocked: ' + Hold.remembered : '';
         return (state === 'unavailable' ? 'Authorization unavailable' : 'Verifying access…') + (hold ? ' · ' + hold : '');
     }
 
@@ -1718,7 +1718,7 @@
     // Members with no key, denied members and installs with no sign of faction membership (no session and
     // no saved war data) keep Torn's controls.
     const Hold = { state: '', cause: '', unlocked: false, context: '', since: 0, failure: '', remembered: '' };
-    const HOLD_TEXT = 'Checking war limits. Start Fight is paused.';
+    const HOLD_TEXT = 'Checking war limits. Start fight is paused.';
     const UNKNOWN_CAUSE = {
         'limits-other-war': 'Limits not set for this war yet',
         'hits-stale': 'ZZCraft has no hits for this war yet',
@@ -1735,7 +1735,7 @@
         if (!Session.pass()) return '';
         const why = Analysis.undecided(input);
         const limitsMissing = !Limits.payload || nowMs() >= Limits.validUntil;
-        if (limitsMissing && (WarRoom.refused || Limits.authFailed)) return 'ZZCraft rejected your key: save it in Settings';
+        if (limitsMissing && (WarRoom.refused || Limits.authFailed)) return 'ZZCraft rejected your key: save it in settings';
         if (limitsMissing && Limits.failed) return 'ZZCraft unavailable';
         if (why && why !== 'limits-missing') {
             // Limits from another war or hit counts not yet covering it: a figure fetched before this target was
@@ -2154,10 +2154,10 @@
 
     // The banner wording while Start Fight is blocked: the agreed cap message, else the server's reason.
     function blockedText(reason, pendingText) {
-        if (Hold.state === 'pending') return pendingText || 'The war has not started yet. Start Fight has been disabled until then.';
+        if (Hold.state === 'pending') return pendingText || 'The war has not started yet. Start fight has been disabled until then.';
         const cap = /^At hit cap \d+\/(\d+)/.exec(reason || '');
-        if (cap) return `War limit reached: you have used all ${cap[1]} hit${cap[1] === '1' ? '' : 's'}. Start Fight is blocked.`;
-        return (reason ? reason + '. ' : 'War limit reached. ') + 'Start Fight is blocked.';
+        if (cap) return `War limit reached: you have used all ${cap[1]} hit${cap[1] === '1' ? '' : 's'}. Start fight is blocked.`;
+        return (reason ? reason + '. ' : 'War limit reached. ') + 'Start fight is blocked.';
     }
 
     // Row 2 follows Start Fight: a gold banner while it is paused, red while it is blocked, orange while the
@@ -2166,7 +2166,7 @@
         guardStartFight();                                  // first, and whether or not the bar is drawn
         const bar = q(document, '.txm-fa-bar');
         if (!bar) return;
-        const hold = Hold.unlocked ? 'Start Fight could not be found to pause it. Do not attack until the war limits show.' : Hold.state === 'hold' ? HOLD_TEXT : '';
+        const hold = Hold.unlocked ? 'Start fight could not be found to pause it. Do not attack until the war limits show.' : Hold.state === 'hold' ? HOLD_TEXT : '';
         const row = q(bar, '.txm-fa-limits'), notice = q(bar, '.txm-fa-warn'), banner = q(bar, '.txm-fa-hold');
         const result = Analysis.display('limits');
         const view = result && result.limits;
@@ -2187,7 +2187,7 @@
             if (Hold.state === 'warn') { main = notEnforcedText(); covered = 'warn'; }
             else if (!result && Hold.remembered) { main = 'Warning: ' + Hold.remembered; covered = 'blocked'; }
             else if (!result) main = analysisFailed ? 'Advice and war checks unavailable' : '';
-            else if (view.pending) { main = 'The war' + (result.war.oppName ? ' with ' + result.war.oppName : '') + ' starts on ' + warStartText() + '. Start Fight has been disabled until then.'; covered = 'blocked'; }
+            else if (view.pending) { main = 'The war' + (result.war.oppName ? ' with ' + result.war.oppName : '') + ' starts on ' + warStartText() + '. Start fight has been disabled until then.'; covered = 'blocked'; }
             // No figure to show: say so once a fetch has failed, not while the first one is still running.
             else if (unavailable) main = Limits.failed && !Limits.inFlight ? 'War limits unavailable. Retrying…' : '';
             else if (view.reason) { main = 'Warning: ' + view.reason; covered = 'blocked'; }
@@ -2212,7 +2212,7 @@
         }
         const age = q(row, '.txm-fa-age');
         // ZZCraft's own data age (RR-13), amber once the figure is overdue or the last fetch failed.
-        setLiveText(age, !Limits.payload ? 'no data' : Limits.dataAt ? 'data ' + Math.max(0, Math.round((nowMs() - Limits.dataAt) / 1000)) + 's old' : 'data age unknown');
+        setLiveText(age, !Limits.payload ? 'No data' : Limits.dataAt ? 'Data ' + Math.max(0, Math.round((nowMs() - Limits.dataAt) / 1000)) + 's old' : 'Data age unknown');
         setAttr(age, 'data-stale', !Limits.payload || !Limits.dataAt || Limits.failed || nowMs() >= Limits.validUntil ? '1' : '0');
     }
 
