@@ -2205,8 +2205,9 @@
 		.rrc-host { position: sticky; top: 0; z-index: 60; margin: 0 0 8px; }
 		/* While the bar is on the page the browser does not scroll it to keep Torn's rows still (scroll anchoring): when the band
 		   shrinks that would take the page above the docked place and move the main button under the member's mouse. Torn's
-		   list moves with the band instead. */
-		html:has(#rrc-bar) { overflow-anchor: none; }
+		   list moves with the band instead. On the body too: Chrome also anchors there once the page holds an absolutely placed
+		   element with no placed parent (Torn's item list has one: its screen-reader-only close button). */
+		html:has(#rrc-bar), html:has(#rrc-bar) body { overflow-anchor: none; }
 		/* Signed in, one line as wide as Torn's list (784 px on a desktop): the brand, the status pill, then the Goal menu, the
 		   main button and the gear. Under it the band, only while it has something to show. */
 		.rrc .rrc-bar--live { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "brand status controls" "band band band"; grid-template-rows: 52px auto; column-gap: 12px; padding: 0 8px; }
@@ -2304,9 +2305,11 @@
 			.rrc .rrc-bar--live .rrc-row { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 			.rrc .rrc-bar--live .rrc-row::-webkit-scrollbar { display: none; }
 			.rrc .rrc-bar--live :is(.rrc-more, .rrc-merits, .rrc-row > .rrc-advice-list) { display: contents; }
-			.rrc .rrc-bar--live .rrc-row > * , .rrc .rrc-bar--live .rrc-row .rrc-adv { flex: none; white-space: nowrap; }
-			.rrc .rrc-bar--live .rrc-row .rrc-adv[data-level="alert"] { order: -1; }
+			.rrc .rrc-bar--live .rrc-row > *, .rrc .rrc-bar--live .rrc-row > .rrc-advice-list > .rrc-adv { flex: none; white-space: nowrap; }
+			.rrc .rrc-bar--live .rrc-row > .rrc-advice-list > .rrc-adv[data-level="alert"] { order: -1; }
 			.rrc .rrc-merits__pop { padding: 4px 10px; }
+			/* The pop-overs sit in that line's wrappers: their own text wraps, and their buttons stay on screen. */
+			.rrc .rrc-bar--live .rrc-pop { white-space: normal; }
 			.rrc .rrc-goal__trigger { width: 40px; padding: 0; justify-content: center; }
 			.rrc .rrc-goal__trigger :is(.rrc-trigger__text, .rrc-trigger__chev) { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 			.rrc .rrc-goal__icon { display: flex; color: var(--rrc-muted); }
