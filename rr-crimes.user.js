@@ -1414,8 +1414,10 @@
 				result = await pressLock(go);
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
-			// (Closing another list at Choose keeps it: the target's own list is still open.)
-			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : result === "closed" && this.opened?.subID === a.subID ? this.opened : null;
+			// Closing another list keeps it only while the target's own list is still open (at Choose); at "Open items" its own
+			// is already shut (Torn closed it as the member opened another), so the next "Open items" is no miss.
+			const own = result === "closed" && this.opened?.subID === a.subID && rowOf(a.subID);
+			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : own && expanded(own) ? this.opened : null;
 			if (result !== "closed" && result !== "unclosed") this.shut = null;
 			return this.record(a, result, info);
 		},
@@ -2173,7 +2175,7 @@
 		.rrc .rrc-switch { position: relative; flex: none; width: 34px; height: 20px; padding: 0; border: 0; border-radius: 999px; background: var(--rrc-line); }
 		.rrc .rrc-switch::after { content: ''; position: absolute; top: -6px; right: -6px; bottom: -6px; left: -6px; }
 		.rrc .rrc-switch > span { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--rrc-muted); transition: transform .15s ease; }
-		.rrc .rrc-switch[aria-checked="true"] { background: var(--rrc-primary); }
+		.rrc .rrc-switch[aria-checked="true"] { background-color: var(--rrc-primary); } /* (not the shorthand: it would reset the phone's background-clip) */
 		.rrc .rrc-switch[aria-checked="true"] > span { transform: translateX(14px); background: #ffffff; }
 		.rrc .rrc-panel__version { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; font-weight: 600; color: var(--rrc-muted); }
 		.rrc .rrc-chip { flex: none; padding: 0 4px; border: 1px solid color-mix(in srgb, var(--rrc-accent) 55%, transparent); border-radius: 3px; color: var(--rrc-accent-fg); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
