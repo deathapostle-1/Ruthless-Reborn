@@ -1414,7 +1414,8 @@
 				result = await pressLock(go);
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
-			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : null;
+			// (Closing another list at Choose keeps it: the target's own list is still open.)
+			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : result === "closed" && this.opened?.subID === a.subID ? this.opened : null;
 			if (result !== "closed" && result !== "unclosed") this.shut = null;
 			return this.record(a, result, info);
 		},
@@ -1924,7 +1925,6 @@
 		warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
 		pin: '<path d="M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z"/><circle cx="12" cy="10" r="2"/>',
 		siren: '<path d="M7 18v-6a5 5 0 0 1 10 0v6"/><path d="M5 18h14v3H5z"/><path d="M12 2v2M4 6l1.5 1.5M20 6l-1.5 1.5"/>',
-		sort: '<path d="M4 6h16M7 12h10M10 18h4"/>',
 		goal: '<path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/>',
 		star: '<path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 16.8l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z"/>',
 		fire: '<path d="M12 21c-3.9 0-6.5-2.7-6.5-6.2 0-4 3.4-6.1 4-10.3 2.5 1.6 4.3 4 4.4 6.6.9-.7 1.4-1.8 1.5-3 1.9 1.8 3.1 4.2 3.1 6.7 0 3.5-2.6 6.2-6.5 6.2z"/>',
@@ -2198,7 +2198,7 @@
 		.rrc .rrc-toggle { min-height: 40px; }
 		.rrc :is(.rrc-leftfor, .rrc-handlist, .rrc-parklist) li { min-height: 40px; }
 		.rrc .rrc-more__pop .rrc-mini { height: 40px; }
-		.rrc .rrc-bar--live :is(.rrc-goal__trigger, .rrc-gear) { min-width: 40px; height: 40px; }
+		.rrc .rrc-bar :is(.rrc-goal__trigger, .rrc-gear) { min-width: 40px; height: 40px; }
 		.rrc .rrc-bar--live .rrc-pop__row { min-height: 44px; }
 	`;
 	const BAR_CSS = `
@@ -2306,7 +2306,7 @@
 			.rrc .rrc-bar--live .rrc-row::-webkit-scrollbar { display: none; }
 			.rrc .rrc-bar--live :is(.rrc-more, .rrc-merits, .rrc-row > .rrc-advice-list) { display: contents; }
 			.rrc .rrc-bar--live .rrc-row > *, .rrc .rrc-bar--live .rrc-row > .rrc-advice-list > .rrc-adv { flex: none; white-space: nowrap; }
-			.rrc .rrc-bar--live .rrc-row > .rrc-advice-list > .rrc-adv[data-level="alert"] { order: -1; }
+			.rrc .rrc-bar--live .rrc-row > .rrc-advice-list > .rrc-adv:is([data-level="alert"], [data-level="unknown"]) { order: -1; } /* never the part cut off */
 			.rrc .rrc-merits__pop { padding: 4px 10px; }
 			/* The pop-overs sit in that line's wrappers: their own text wraps, and their buttons stay on screen. */
 			.rrc .rrc-bar--live .rrc-pop { white-space: normal; }
@@ -2348,6 +2348,14 @@
 		.rrc .rrc-last.rrc-warn { color: var(--rrc-close); }
 		.rrc .rrc-last.rrc-bad { color: var(--rrc-below); }
 		.rrc .rrc-logtext { display: block; width: 100%; min-height: 120px; margin: 0; padding: 8px; border: 1px solid var(--rrc-line); border-radius: 4px; background: var(--rrc-sunken); color: var(--rrc-text); font: 11px/1.4 ui-monospace, Consolas, monospace; resize: vertical; -webkit-user-select: text; user-select: text; }
+		/* The settings sheet on a phone or touch screen: a finger's sizes (the switches keep their look, in a taller target). */
+		@media (pointer: coarse), (max-width: 719px) {
+			.rrc .rrc-panel .rrc-btn { height: 40px; }
+			.rrc .rrc-panel .rrc-btn--icon { width: 40px; }
+			.rrc .rrc-panel .rrc-key__input { height: 40px; }
+			.rrc .rrc-switch { width: 44px; height: 40px; padding: 10px 5px; background-clip: content-box; }
+			.rrc .rrc-switch > span { top: 13px; left: 8px; }
+		}
 	`;
 	const STYLE = CREST_CSS + BAR_CSS + LEDGER_CSS; // everything the bar mounts, in its one style element
 	const BRAND = `<div class="rrc-brand">${skull(30)}<span class="rrc-title"><span class="rrc-eyebrow">Ruthless Reborn</span><span class="rrc-name">Crimes · Arson</span></span></div>`;
@@ -2360,7 +2368,7 @@
 		// list on this page; barTop: the bar's top as the member's last press (or that dock) left it. stray: where the main
 		// button was ({ rect, until }) while a press landing there is the bar's.
 		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, goalOpen: false, frame: 0, clickOwed: false,
-		flash: null, flashTimer: 0, docked: false, barTop: null, stray: null,
+		flash: null, flashTimer: 0, docked: false, barTop: null, stray: null, anchors: null,
 		// Torn's changes and replies redraw the bar once per frame, however many come in it (a hidden tab draws when shown).
 		refresh() { if (booted && !this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; safe("panel", () => this.draw()); }); },
 		// At once: the member's own actions and each press's result, so the bar already shows the next step.
@@ -2381,6 +2389,7 @@
 			if (this.open && !(plan && this.lists(plan)[this.open]?.length)) this.open = false;
 			if (!crime) {
 				this.box?.remove();
+				this.anchor(false);
 				Object.assign(this, { plan: null, box: null, html: "", docked: false, barTop: null, stray: null });
 			} else {
 				const box = this.mount(root);
@@ -2454,13 +2463,13 @@
 		// its sticky top), in the STRAY_MS after it moved or was last pressed: stopped in the capture phase before Torn's page
 		// sees them (pointer down and up, mouse down and up, click, and a double, middle or right click's events), and the
 		// mouse-down is a press of the main button. Each one keeps the spot the bar's a while longer. A press on the main button
-		// itself, a pop-over, the settings sheet, the recipe pop-up, a row's $ pill or the picker's material stats is never one;
+		// itself, an open pop-over (not the Merits notes shown inline), the settings sheet, the recipe pop-up, a row's $ pill or the picker's material stats is never one;
 		// the rest of the bar is (after a short re-dock its band sits where the button was: a spam press there is the button's).
 		catchStrays() {
 			let caught = false, pointer = false;
 			const at = (e) => {
 				const z = this.stray, r = z?.rect;
-				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc-go, .rrc-pop, .rrc-overlay, .rrc-tip, .rrc-pill, .rrc-matstats") &&
+				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc-go, .rrc-pop:not([hidden]), .rrc-overlay, .rrc-tip, .rrc-pill, .rrc-matstats") &&
 					e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
 			};
 			for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "dblclick", "contextmenu"]) window.addEventListener(type, (e) => {
@@ -2500,6 +2509,7 @@
 			// Always this version's: a style an older RR Crimes left on the page (another copy, an older version) is replaced.
 			if (style.textContent !== STYLE) style.textContent = STYLE;
 			if (!this.box?.isConnected) {
+				this.anchor(true);
 				const box = el("div", "rrc-host rrc");
 				box.id = "rrc-bar";
 				box.addEventListener("click", (e) => this.onClick(e));
@@ -2545,6 +2555,13 @@
 			if (this.box.nextElementSibling !== root) root.before(this.box); // right above the list, also after Torn redraws it
 			return this.box;
 		},
+		// BAR_CSS turns scroll anchoring off while the bar is on the page, through :has(); this does it where :has() is missing,
+		// keeping the page's own values to put back when the bar goes.
+		anchor(off) {
+			if (off && !this.anchors) this.anchors = [document.documentElement, document.body].map((e) => [e, e.style.overflowAnchor]);
+			for (const [e, was] of this.anchors || []) e.style.overflowAnchor = off ? "none" : was;
+			if (!off) this.anchors = null;
+		},
 		// Where sign-in stands, and what the gated bar says about it.
 		access() {
 			if (!apiKeyLoaded) return ["verifying", "Loading…"];
@@ -2566,7 +2583,7 @@
 		// The member's three lists, from a plan: Your call (parked steps, the member's to time), Finish by hand and Not worth it
 		// (the targets the button leaves, split by why); and the Arsonal checklist behind the Merits pill on a narrow bar.
 		lists(p) {
-			return { park: p.parked, hand: p.left.filter((x) => !worthless(x.why)), left: p.left.filter((x) => worthless(x.why)), merits: goal() === "merits" ? p.merits.arsonal : [] };
+			return { park: p.parked, hand: p.left.filter((x) => !worthless(x.why)), left: p.left.filter((x) => worthless(x.why)), merits: goal() === "merits" && p.data === "ok" ? p.merits.arsonal : [] };
 		},
 		// Signed in, on one line: the brand, the status pill, the Goal menu, the main button and the gear. Under it the band,
 		// while it has something to show: a lasting problem, a press's problem (a while: flash), the lists (each a pill that
@@ -2588,6 +2605,7 @@
 			const pill = state ? [state[0] === "warn" ? "warn" : "wait", state[0], state[3], state[2]] : count ? ["ok", "check", `${count} ready`, `${count} ready for the button`] :
 				short.length && nerve.known ? ["warn", "timer", `Nerve ${nerve.current}/${nerve.max} — waiting`, "Waiting for nerve to start the next job"] :
 				p.burning.length || p.waiting.length ? ["wait", "timer", "Waiting on Torn"] : p.parked.length ? ["wait", "info", "Your call"] : ["wait", "info", "Nothing to press"];
+			if (p.data === "ok" && !nerve.known) pill[3] = (pill[3] || pill[2]) + " · Nerve unknown — jobs start without a nerve check";
 			// The lists: Your call's parked steps each with its own button; a left target with why (a stuck one's Reset tries its
 			// step again). A pill for each list holding something opens it.
 			const L = this.lists(p);
