@@ -42,7 +42,7 @@
 	const MATERIALS_REFRESH_MS = 60 * 60 * 1000; // the server re-reads Torn's prices hourly
 	const MATERIALS_KEEP_MS = 2 * 60 * 60 * 1000; // a failed refresh keeps the last good prices this long after they were read
 	const LIST_WAIT_MS = 15 * 1000; // Torn sends its target list on open and every 5 s: none by then means this browser cannot read it
-	const PROFIT_FLOOR = 5000; // project lead's rule: only targets worth at least $5k profit per nerve are worked
+	const PROFIT_FLOOR = 5000; // Min PPN until the member sets it (profit per nerve to start a job), and the Ledger's "$" band top
 	// Session timings follow the RR Script Auth server: a session ends five minutes after the
 	// membership check, and the server reuses that check for four minutes, so renewing sooner
 	// would only return a session with the same end time.
@@ -52,6 +52,8 @@
 	const GATE_RETRY_MS = 60 * 1000; // server's failure cooldown and Retry-After
 	const API_KEY_STORAGE = "rr_crimes_api_key_v1";
 	const ORDER_STORAGE = "rr_crimes_order_v1";
+	const GOAL_STORAGE = "rr_crimes_goal_v1";
+	const MIN_PPN_STORAGE = "rr_crimes_min_ppn_v1";
 	const LOG_STORAGE = "rr_crimes_log_v1";
 	const STORAGE_TIMEOUT_MS = 10 * 1000; // protected storage that does not answer counts as failed
 	const LOCK_TIMEOUT_MS = 3 * 1000; // another tab's login is not waited for longer than this
@@ -526,12 +528,29 @@
 			actions: (t.availableActions || []).map((a) => ({ crimeID: a.crimeID, nerve: a.nerve, title: a.title })),
 			damage: t.damage ?? 0, failReason: t.failReason || null, investigation: t.investigation ?? null,
 			icons: t.icons || [], suitable: t.suitable || [], itemsNeeded: t.itemsNeeded || [], sort: t.sort,
+			// Unique outcomes held (Torn's star pips), the building's areas, and Torn's fire readings (up to 3, 5 s apart).
+			secrets: Number(t.secretsAvailable) || 0, areas: t.areasAmount, flames,
 			// The fire as Torn draws it now: its latest timed reading at or before Torn's clock, the first while none is due.
 			get snapshot() {
 				const now = (Date.now() - TornData.offset) / 1000, f = flames.filter((x) => x.time <= now).pop() || flames[0];
 				return f ? { areas: f.areas, averageIntensity: f.averageIntensity, onScene: !!f.firefightersInProgress, incoming: !!f.firefightersIncoming } : null;
 			},
 		};
+	}
+
+	// The member's nerve from Torn's sidebar ("Nerve:" then "120/145"), or null when this page can't read it (another
+	// layout, a Torn change): the planner then does not limit by nerve. Found by the label's text and the value's shape,
+	// as Torn's class names carry build hashes; the bar's own nerve class is the second way in (the rows' nerve costs
+	// share that class, so only the sidebar is searched while it is there).
+	const NERVE_VALUE = /^(\d+)\s*\/\s*(\d+)$/;
+	function readNerve() {
+		try {
+			const root = document.getElementById?.("sidebarroot") || document;
+			const value = (els) => { for (const e of els) { const m = NERVE_VALUE.exec(text(e)); if (m) return { current: Number(m[1]), max: Number(m[2]) }; } return null; };
+			for (const name of qa(root, sel("bar-name"))) if (/^nerve\b/i.test(text(name))) { const v = value(name.parentElement?.children || []); if (v) return v; }
+			for (const bar of qa(root, sel("nerve"))) { const v = value(qa(bar, "p, span")); if (v) return v; }
+		} catch (e) {}
+		return null;
 	}
 
 	// Torn's refusal of an action, as its page reads one: DB.uiError, or an error at the reply's top level (its shape is in
@@ -647,6 +666,11 @@
 			const entry = ActionLog.add(req.subID, this.tab + ":" + ++this.replies,
 				{ crimeID: req.crimeID, itemID: req.itemID, at: Date.now(), result: DB.outcome.result, damage: raw ? raw.damage ?? 0 : null });
 			Pending.clear(req.subID, req.crimeID);
+			// An item that worked in a Place, Ignite, Stoke or Dampen is used, for Arsonal (kept once, for good).
+			const used = usedItems();
+			if (entry && won(entry) && req.itemID && [ACTION.place, ACTION.ignite, ACTION.stoke, ACTION.dampen].includes(req.crimeID) && !used.includes(req.itemID)) {
+				storeSet(USED_STORAGE, JSON.stringify(used.concat(req.itemID)));
+			}
 			if (entry) this.emit("attempt", { subID: req.subID, entry, target: this.targets.get(req.subID) || null });
 		},
 	};
@@ -688,6 +712,10 @@
 			if (ids.includes(subID)) storeSet(ACTIONS_STORAGE, JSON.stringify(ids.filter((x) => x !== subID)));
 		},
 	};
+	// The arson items this browser has seen used (presses by hand too), as Torn item ids, kept for good: Merits' Arsonal
+	// checklist. Nothing is sent anywhere.
+	const USED_STORAGE = "rr_crimes_used_v1";
+	const usedItems = () => readList(USED_STORAGE).filter(Number.isSafeInteger);
 	// A commit this browser made whose reply has not come yet, one per target and shared by the tabs: until it comes the
 	// button presses nothing more on that target, and if it has not come a minute after the press (whichever page made it)
 	// the target is left to the member for good (planNow swaps the note for the log's "lost" note). Cleared by that
@@ -778,9 +806,21 @@
 	// ---- arson ----
 	const STEP_VERB = { evidence: "Plant", place: "Place", ignite: "Ignite with", stoke: "Stoke with", dampen: "Dampen with" };
 	const NEVER = "Torn's answer never came — finish this target by hand";
+	// Torn's nerve for each action (its availableActions): Inquire 0, Breach 3, Plant, Place, Ignite, Stoke and Dampen 5, Collect 2.
+	const NERVE = { [ACTION.inquire]: 0, [ACTION.breach]: 3, [ACTION.plant]: 5, [ACTION.place]: 5, [ACTION.ignite]: 5, [ACTION.stoke]: 5, [ACTION.dampen]: 5, [ACTION.collect]: 2 };
+	// Min PPN as a reason names it: $5k, $5.2k.
+	const minK = (n) => "$" + +(n / 1000).toFixed(2) + "k";
+	// Fire advice: a dampen aims this many points under the limit, pressed once damage is this many seconds from it (two of
+	// Torn's readings, so the next list still finds it in time).
+	const FIRE_MARGIN = 3, FIRE_AHEAD_S = 10;
+	// Arsonal (an honor: use all fifteen): the Ledger's igniters, accelerants and dampeners, in Torn's picker order.
+	const ARSONAL = ["lighter", "flamethrower", "molotov", "gasoline", "diesel", "kerosene", "potassium_nitrate", "magnesium", "thermite",
+		"oxygen", "methane", "hydrogen", "blanket", "sand", "fire_extinguisher"];
+	const inRecipes = new WeakMap(); // a recipe list → the items its recipes use (optional ones left out)
+	const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
 	// The project lead's "Not worth it" is the profit reasons a target is left for; every other reason needs the member's
 	// hand ("Finish by hand").
-	const worthless = (why) => /^(Under \$5k per nerve|Ledger says this loses money|No recipe in the Ledger|Ledger recipe not verified)/.test(why);
+	const worthless = (why) => /^(Under \$[\d.]+k per nerve|Ledger says this loses money|No recipe in the Ledger|Ledger recipe not verified)/.test(why);
 	const whyLabel = (why) => (worthless(why) ? "Not worth it" : "Finish by hand");
 	// Inquire answers "INQUIRED"; every other action "success" (or "failure", "critical failure", "error").
 	const won = (e) => e.result === "success" || e.result === "INQUIRED";
@@ -810,10 +850,11 @@
 			return out;
 		},
 
-		// The Ledger's figures for a recipe: its material cost (the server's market prices, tools free, optional items left
-		// out), its nerve (10, and 5 per item placed, planted, stoked or dampened, plus any nerve the Ledger does not count:
-		// Breach) and its profit per nerve on the average payout.
-		sums(recipe, extraNerve = 0) {
+		// The Ledger's figures for a recipe at Torn's real nerve: its material cost (the server's market prices, tools free,
+		// optional items left out), its nerve (Ignite 5, Collect 2, 5 per item placed, planted, stoked or dampened, and
+		// Breach's 3 when the job has one: then it is the Ledger's own 10 + 5 per item) and its profit per nerve on the
+		// average payout.
+		sums(recipe, breach = NERVE[ACTION.breach]) {
 			const a = recipe.actions;
 			const used = (kind) => (a[kind] || []).filter((i) => !i.optional);
 			let items = 0, cost = 0;
@@ -824,21 +865,94 @@
 					if (!m?.isTool) cost += i.qty * (m?.price ?? 0);
 				}
 			}
-			const nerve = 10 + items * 5 + extraNerve;
+			const nerve = NERVE[ACTION.ignite] + NERVE[ACTION.collect] + items * NERVE[ACTION.place] + breach;
 			return { cost, nerve, ppn: ((recipe.payoutMin + recipe.payoutMax) / 2 - cost) / nerve };
 		},
-		profitPerNerve(recipe, extraNerve = 0) { return Arson.sums(recipe, extraNerve).ppn; },
-		// A target's figures as the planner counts them: Breach's nerve once Torn offers it. The rows and the pop-up show these.
-		sumsFor(t, recipe) { return Arson.sums(recipe, t.actions?.find((x) => x.crimeID === ACTION.breach)?.nerve || 0); },
+		profitPerNerve(recipe) { return Arson.sums(recipe).ppn; },
+		// A target's whole job, as the planner, the row's pill and the pop-up all count it: Breach's 3 unless this browser
+		// saw its Inquire and Torn then offered no Breach (Torn offers one right after the Inquire, if at all). Before the
+		// Inquire, or for a target inquired elsewhere, the Breach is assumed (the Ledger's own figure). So the figure only
+		// rises after Inquire, and a job that passed Min PPN at Inquire still passes at Breach.
+		sumsFor(t, recipe, entries = ActionLog.get(t.subID)) {
+			const offered = (crimeID) => !!t.actions?.some((x) => x.crimeID === crimeID), done = (crimeID) => entries.some((e) => e.crimeID === crimeID && won(e));
+			const none = done(ACTION.inquire) && !offered(ACTION.inquire) && !offered(ACTION.breach) && !done(ACTION.breach);
+			return Arson.sums(recipe, none ? 0 : NERVE[ACTION.breach]);
+		},
+		// A job's damage requirement from Torn's icons: C2 total destruction, C3 "Less than X%" and C4 "More than X%" (X its
+		// value), C5 "Between X% and Y%" (no value: read from its title). {} for none (C1, insurance, pays by the damage).
+		requirement(icons) {
+			const c = (icons || []).find((i) => /^C[2-5]$/.test(i?.type)), v = Number(c?.value);
+			if (!c) return {};
+			if (c.type === "C2") return { min: 100 };
+			if (c.type !== "C5") return Number.isFinite(v) ? (c.type === "C3" ? { max: v } : { min: v }) : {};
+			const m = /(\d+(?:\.\d+)?)%\D+(\d+(?:\.\d+)?)%/.exec(c.title || "");
+			return m ? { min: Number(m[1]), max: Number(m[2]) } : {};
+		},
+		// Advice on a parked Stoke or Dampen, for the member to press (the button never does), or null with no fire reading.
+		// From Torn's readings (flamesPrefetch: up to 3, 5 s apart, in Torn's seconds; now is Torn's clock): damage rises at
+		// the readings' rate until it meets the areas' average intensity, which falls 0.2 a second, so the fire is heading
+		// for `predicted` (Emforus' rules, checked against one recorded fire: advice only). A stoke is needed when that is
+		// under the minimum, once the momentum has settled; a dampen when it reaches the limit less FIRE_MARGIN, pressed once
+		// damage is FIRE_AHEAD_S from it. Responders at level 3 of 5, or on scene: a press risks arrest.
+		fireAdvice(t, kind, now) {
+			const r = t.flames || [];
+			if (!r.length) return null;
+			const first = r[0], last = r[r.length - 1], cur = r.filter((x) => x.time <= now).pop() || first;
+			if (last.stopped) return { advice: "Not needed", why: "The fire is out", predicted: last.damage };
+			if (cur.firefightersInProgress || cur.enrouteLevel >= 3) return { advice: "Wait (responders)", why: "Responders are close: a press risks arrest", predicted: null };
+			const rate = last.time > first.time ? Math.max(0, (last.damage - first.damage) / (last.time - first.time)) : 0;
+			const heat = last.areas.reduce((n, a) => n + (a.i || 0), 0) / (last.areas.length || 1);
+			const predicted = Math.min(100, last.damage + (heat > last.damage && rate > 0 ? rate * (heat - last.damage) / (rate + 0.2) : 0));
+			const { min, max } = Arson.requirement(t.icons), heading = `Heading for about ${Math.round(predicted)}%`;
+			const say = (advice, why) => ({ advice, why, predicted: Math.round(predicted * 10) / 10 });
+			if (kind === "dampen") {
+				if (max === undefined) return say("Not needed", "No damage limit");
+				const top = max - FIRE_MARGIN, soon = Math.min(predicted, cur.damage + rate * (now - cur.time + FIRE_AHEAD_S));
+				if (predicted < top) return say("Not needed", `${heading}, under ${max}%`);
+				return soon >= top ? say("Dampen now", `${heading}, over ${top}%`) : say("Not needed", `Not yet: dampen at about ${top}%`);
+			}
+			if (min === undefined) return say("Not needed", "No damage minimum");
+			if (last.areas.some((a) => a.momentum > 0)) return say("Not needed", "Still growing: check again when it settles");
+			return predicted < Math.min(100, min + FIRE_MARGIN) ? say("Stoke now", `${heading}, needs over ${min}%`) : say("Not needed", `${heading}, over ${min}%`);
+		},
+		// The Arsonal checklist: each of the 15 items, whether this browser has seen it used (seen: Torn item ids), and
+		// whether it is for the member to use by hand (no recipe uses it: the Molotov Cocktail, Sand, the Fire Extinguisher).
+		arsonal(recipes, materials, seen) {
+			if (!inRecipes.has(recipes)) inRecipes.set(recipes, new Set([...recipes.values()].flatMap((r) => STEP_KINDS.flatMap((k) => (r.actions[k] || []).filter((i) => !i.optional).map((i) => i.resourceId)))));
+			const inUse = inRecipes.get(recipes);
+			return ARSONAL.map((id) => { const m = materials.get(id); return { id, name: m?.name ?? id, used: !!m && seen.has(m.tornId), byHand: !inUse.has(id) }; });
+		},
 
-		// 1.2.0. Pure: Torn's targets (TornData.targets, in Torn's list order), each target's action log and Torn's item
-		// stock (TornData.items) in, the next game action per target out. data says whether recipes and prices are in. Each
-		// action is one press of Torn's own. Every listed target not yet collected or dismissed lands in exactly one of queue, parked,
-		// burning (a lit fire, nothing to press now), left (for the member) or waiting (no fire, nothing to press now). fresh lists
-		// the targets past Inquire, not seen inquired here, that Torn's data shows with nothing placed (for planNow to note).
-		plan({ targets, log, recipes, materials, items, order }) {
+		// 1.3.0. Pure but for the clock: Torn's targets (TornData.targets, in Torn's list order), each target's action log,
+		// Torn's item stock (TornData.items) and the member's settings in, the next game action per target out. Each action is
+		// one press of Torn's own.
+		// In: order ("stage" Collect first, "profit" Most profit, "list" Top down); goal ("profit" | "merits"); minPpn (Profit
+		// starts no job under it); nerve ({ current, max } from Torn's sidebar, or null: unknown, no limit); drawn (subIDs of
+		// rows Torn has drawn: they win a tie); used (Torn item ids seen used here); now (ms on this PC's clock).
+		// Out, every listed target not yet collected or dismissed in exactly one of queue, parked, burning, left, waiting:
+		//   queue: [action] in press order; parked: [action], the member's to time (a timed Stoke, every Dampen);
+		//   action: { subID, kind, crimeID, itemID, item, verb, sub, nerve, retry };
+		//   burning: [{ subID }] a lit fire, nothing to press now; left: [{ subID, why }] for the member (worthless(why):
+		//   "Not worth it", else "Finish by hand"); waiting: [{ subID, needs? }] nothing to press now, or (needs: its whole
+		//   nerve) not started for want of nerve;
+		//   fresh: [subID] past Inquire, not seen inquired here, nothing placed (for planNow to note);
+		//   data: "ok" | "no-recipes" | "no-prices"; goal: "profit" | "merits";
+		//   nerve: { known, current, max, owed }: owed is what the started jobs still need, their Collect included;
+		//   fire: [{ subID, kind, advice, why, predicted }] for each parked step with readings (Arson.fireAdvice);
+		//   merits: { arsonal: [{ id, name, used, byHand }] (Arson.arsonal), cooking: [{ subID }] (Cooking With Gas: a 5-area
+		//   target not started while the member holds Thermite; a note only, never queued) }.
+		// Starting a job (its first nerve, or the Inquire before it) needs Min PPN (Profit) and stock, and nerve: what is owed
+		// plus its whole job. The jobs that fit are filled best first (Profit: profit per nerve; Merits: its order below), and
+		// one that does not fit never holds back the next. Started jobs always finish.
+		// Press order: started jobs first, a stoke or dampen whose responders come soonest first; then (Merits, for jobs not
+		// started) unique outcomes, then an item not yet seen used (Arsonal), then the least nerve (Hotshot); then the order
+		// setting; then a row already drawn; then Torn's order.
+		plan({ targets, log, recipes, materials, items, order, goal = "profit", minPpn = PROFIT_FLOOR, nerve = null, drawn = new Set(), used = usedItems(), now = Date.now() }) {
 			const data = Recipes.state !== "ok" ? "no-recipes" : Materials.state !== "ok" ? "no-prices" : "ok";
-			const burning = [], left = [], waiting = [], rows = [], fresh = [];
+			const burning = [], left = [], waiting = [], rows = [], fresh = [], fires = [], cooking = [];
+			const merits = goal === "merits", seen = new Set(used), tornNow = (now - TornData.offset) / 1000;
+			const remain = new Map(); // a started job's nerve still to spend, by subID
+			let index = 0;
 			// How many of an item the member can use: none when Torn lists none, marks it locked, or marks it out of fuel
 			// (hasAmmo false: a Flamethrower with no fuel, its picker cell disabled).
 			const stock = (tornId) => { const i = items.find((x) => x.itemID === tornId); return i && !i.locked && i.hasAmmo !== false ? i.total : 0; };
@@ -847,25 +961,35 @@
 				const i = items.find((x) => x.itemID === materials.get(s.resourceId).tornId);
 				return "Out of " + s.item + (i && !i.locked && i.total > 0 && i.hasAmmo === false ? " fuel" : "");
 			};
+			const thermite = stock(materials.get("thermite")?.tornId);
 			targets.forEach((t) => {
-				const subID = t.subID, entries = log.get(subID), last = entries[entries.length - 1], fire = t.snapshot;
+				const subID = t.subID, at = index++, entries = log.get(subID), last = entries[entries.length - 1], fire = t.snapshot;
 				const offered = (crimeID) => t.actions.find((x) => x.crimeID === crimeID);
 				const skip = (why) => void left.push({ subID, why });
 				const later = () => void (fire ? burning : waiting).push({ subID });
 				const recipe = recipes.get(String(t.scenario).toLowerCase());
 				const breach = offered(ACTION.breach), inquire = offered(ACTION.inquire), plant = offered(ACTION.plant), collect = offered(ACTION.collect);
-				const ppn = recipe && data === "ok" ? Arson.sumsFor(t, recipe).ppn : 0;
-				// A try that failed is pressed again, marked as a retry.
+				// Started: a nerve-costing action worked here. Its whole job's figures, as the pill and the pop-up show them.
+				const started = entries.some((e) => e.crimeID !== ACTION.inquire && won(e));
+				const sums = recipe && data === "ok" ? Arson.sumsFor(t, recipe, entries) : null, ppn = sums ? sums.ppn : 0;
+				let unseenItem = false; // (Merits) its recipe uses an Arsonal item not yet seen used
+				// A try that failed is pressed again, marked as a retry. A stoke or dampen meets its responders when its building's
+				// response time has run from the Ignite (the Ledger's times; the longest when unknown).
 				const act = (rank, kind, crimeID, nerve, verb, more) => {
 					const retry = !!last && last.crimeID === crimeID && !won(last);
-					rows.push({ rank, ppn, action: { subID, kind, crimeID, itemID: null, item: null, verb: (retry ? "Retry: " : "") + verb, sub: "", nerve, retry, ...more } });
+					const lit = (kind === "stoke" || kind === "dampen") && entries.filter((e) => e.crimeID === ACTION.ignite && won(e)).pop();
+					rows.push({ rank, ppn, at, started: started || rank === 0, need: sums ? sums.nerve : 0, unique: t.secrets > 0, newItem: unseenItem,
+						burn: lit ? lit.at + (BUILDINGS[t.building]?.[0] > 0 ? BUILDINGS[t.building][0] : 480) * 1000 : Infinity,
+						action: { subID, kind, crimeID, itemID: null, item: null, verb: (retry ? "Retry: " : "") + verb, sub: "", nerve, retry, ...more } });
 				};
 				// Collected or dismissed: finished, though Torn's list can show it a while longer (or, after the last target, until the next one).
 				if (entries.some((e) => (e.crimeID === ACTION.collect && won(e)) || e.crimeID === ACTION.prepare)) return;
-				if (fire?.onScene) return later(); // nothing, not even a dismiss, while responders are on scene
+				if (t.areas === 5 && !started && !t.failReason && thermite > 0) cooking.push({ subID });
+				// Nothing, not even a dismiss, while responders are on scene; a started job may still need its Collect.
+				if (fire?.onScene) { if (started) remain.set(subID, NERVE[ACTION.collect]); return later(); }
 				// Failed (not enough or too much damage) and over: Torn's own dismiss clears it, spending nothing.
 				if (t.failReason && !t.actions.length) return act(0, "dismiss", ACTION.prepare, 0, "Dismiss", { sub: t.failReason });
-				if (collect) return act(0, "collect", collect.crimeID, collect.nerve, "Collect");
+				if (collect) { remain.set(subID, collect.nerve); return act(0, "collect", collect.crimeID, collect.nerve, "Collect"); }
 				if (t.failReason) return later(); // no item goes into a failed job
 				// Once off recipe, always (planNow's note): a later Place here would make Torn's data look whole again, with the
 				// count wrong.
@@ -889,13 +1013,16 @@
 				if (recipe.needsVerification) return skip("Ledger recipe not verified yet.");
 				const steps = Arson.recipeSteps(recipe);
 				if (steps.some((s) => s.item === null)) return skip("Unknown item in the recipe.");
-				// Price and stock decide only whether to start: before Inquire and again before the first action that costs nerve
-				// (with Breach's nerve once Torn offers it). A started target is finished whatever prices say now.
-				if (!entries.some((e) => e.crimeID !== ACTION.inquire && won(e))) {
+				unseenItem = steps.some((s) => ARSONAL.includes(s.resourceId) && !seen.has(materials.get(s.resourceId).tornId));
+				// A started job owes its whole job less the nerve its log shows spent, at least its Collect.
+				if (started) remain.set(subID, Math.max(NERVE[ACTION.collect], sums.nerve - entries.reduce((n, e) => n + (won(e) && NERVE[e.crimeID] || 0), 0)));
+				// Price, Min PPN (Profit; Merits goes by nerve instead, never at a loss) and stock decide only whether to start:
+				// before Inquire and again before the first action that costs nerve. A started target is finished whatever they say now.
+				if (!started) {
 					const unpriced = steps.find((s) => !materials.get(s.resourceId).priced);
 					if (unpriced) return skip("No market price for " + unpriced.item);
 					if (ppn <= 0) return skip("Ledger says this loses money.");
-					if (ppn < PROFIT_FLOOR) return skip(`Under $5k per nerve (${usdK(ppn)})`);
+					if (!merits && ppn < minPpn) return skip(`Under ${minK(minPpn)} per nerve (${usdK(ppn)})`);
 					// No nerve goes into a target the member cannot finish: every item the recipe uses up, and one of each tool. The
 					// evidence only while Torn may still ask for its Plant (Inquire, Breach or Plant offered): past that it is planted.
 					const short = steps.find((s) => {
@@ -931,12 +1058,28 @@
 				if (!usable) return later(); // nothing to press now: Torn does not offer the step (or every step is done)
 				act(s.park ? 3 : 1, s.kind, a.crimeID, a.nerve, STEP_VERB[s.kind] + " " + s.item,
 					{ itemID, item: s.item, sub: s.of > 1 ? `${s.n} of ${s.of}` : "" });
+				// A parked step's fire advice (the member presses it).
+				const advice = s.park && Arson.fireAdvice(t, s.kind, tornNow);
+				if (advice) fires.push({ subID, kind: s.kind, ...advice });
 			});
-			const live = rows.filter((r) => r.rank !== 3);
-			// Array sort is stable, so ties keep Torn's list order.
-			if (order === "stage") live.sort((a, b) => a.rank - b.rank);
-			else if (order === "profit") live.sort((a, b) => b.ppn - a.ppn);
-			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, waiting, fresh, data };
+			// What the started jobs still need (a target left to the member is not counted).
+			const gone = new Set(left.map((l) => l.subID)), owed = [...remain].reduce((n, [id, r]) => n + (gone.has(id) ? 0 : r), 0);
+			const byOrder = (a, b) => order === "stage" ? cmp(a.rank, b.rank) : order === "profit" ? cmp(b.ppn, a.ppn) : order === "list" ? cmp(a.at, b.at) : 0;
+			const byMerit = (a, b) => cmp(b.unique, a.unique) || cmp(b.newItem, a.newItem) || cmp(a.need, b.need);
+			const tie = (a, b) => cmp(drawn.has(b.action.subID), drawn.has(a.action.subID)) || cmp(a.at, b.at);
+			// The nerve budget: jobs not started, best first, each only if its whole job fits what is left.
+			let free = nerve && Number.isFinite(nerve.current) ? nerve.current - owed : Infinity;
+			const short = new Set();
+			for (const r of rows.filter((x) => !x.started).sort((a, b) => (merits ? byMerit(a, b) : cmp(b.ppn, a.ppn)) || tie(a, b))) {
+				if (r.need <= free) free -= r.need;
+				else { short.add(r); waiting.push({ subID: r.action.subID, needs: r.need }); }
+			}
+			const live = rows.filter((r) => r.rank !== 3 && !short.has(r))
+				.sort((a, b) => cmp(b.started, a.started) || cmp(a.burn, b.burn) || (merits && !a.started && byMerit(a, b)) || byOrder(a, b) || tie(a, b));
+			const known = free !== Infinity;
+			return { queue: live.map((r) => r.action), parked: rows.filter((r) => r.rank === 3).map((r) => r.action), burning, left, waiting, fresh, data,
+				goal: merits ? "merits" : "profit", nerve: { known, current: known ? nerve.current : null, max: known ? nerve.max : null, owed }, fire: fires,
+				merits: { arsonal: Arson.arsonal(recipes, materials, seen), cooking } };
 		},
 	};
 	// The crimes this script can drive; the panel uses the first whose detect() returns its page root.
@@ -1020,10 +1163,12 @@
 		wakeTimer = setTimeout(() => { wakeTimer = 0; Panel.refresh(); }, ms);
 	};
 	function planNow() {
-		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], data });
+		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], fresh: [], data, goal: goal(),
+			nerve: { known: false, current: null, max: null, owed: 0 }, fire: [], merits: { arsonal: [], cooking: [] } });
 		if (!listSeen) return none("no-list");
 		if (TornData.empty) return none("no-targets");
-		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items, order: order(), now: Date.now() });
+		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items,
+			order: order(), goal: goal(), minPpn: minPpn(), nerve: readNerve(), now: Date.now() });
 		// Seen here with nothing placed: noted once in its log, as its Inquire would be, so its own Places from now on are
 		// counted (Torn then offers Ignite) and not taken for ones made elsewhere. Never a reply: a pending note still waits.
 		for (const subID of p.fresh) ActionLog.add(subID, "fresh", { crimeID: null, itemID: null, at: Date.now(), result: "fresh", damage: null });
@@ -1667,6 +1812,9 @@
 	const ORDERS = [["stage", "Collect first", "Collect first"], ["profit", "Most profit first", "Most profit"], ["list", "Top to bottom", "Top down"]];
 	const FLASH_MS = 4000; // a press's problem shows in the main button's second line this long
 	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
+	// The goal (Profit until set) and Min PPN (profit per nerve to start a job in Profit: $5,000 until set to a number of 0 or more).
+	const goal = () => (storeGet(GOAL_STORAGE) === "merits" ? "merits" : "profit");
+	const minPpn = () => { const s = storeGet(MIN_PPN_STORAGE), v = s === null || s === "" ? NaN : Number(s); return Number.isFinite(v) && v >= 0 ? v : PROFIT_FLOOR; };
 	const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 	// Crest display, as Attack Advisor draws it: the faction skull (64px webp) and the stroke icons the bar and sheet use.
 	const SKULL = 'data:image/webp;base64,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';
