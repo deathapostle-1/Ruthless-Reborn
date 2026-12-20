@@ -1194,7 +1194,9 @@
 	// A drop with no reply to take off waits for one as long (the bar can show a press before its reply comes).
 	const NERVE_LAG_MS = 3000;
 	let barSeen = null, unshown = []; // the bar's last value; [{ n, at }]: n > 0 a reply's nerve, n < 0 a drop with no reply yet
+	const expireNerve = (now = monoNow()) => { unshown = unshown.filter((x) => now - x.at >= 0 && now - x.at < NERVE_LAG_MS); };
 	const settleNerve = (n) => {
+		expireNerve();
 		for (const x of unshown) {
 			if (!n) break;
 			if (Math.sign(x.n) === Math.sign(n)) continue;
@@ -1210,7 +1212,7 @@
 		const read = readNerve(), now = monoNow();
 		if (!read) { barSeen = null; return null; }
 		if (barSeen === null) unshown = []; // replies before the bar could be read are in its first value
-		unshown = unshown.filter((x) => now - x.at >= 0 && now - x.at < NERVE_LAG_MS);
+		expireNerve(now);
 		if (barSeen !== null && read.current < barSeen) settleNerve(read.current - barSeen);
 		barSeen = read.current;
 		return { current: Math.max(0, read.current - unshown.reduce((s, x) => s + Math.max(0, x.n), 0)), max: read.max };
@@ -1370,6 +1372,7 @@
 		unseen: ["warn", () => "Can't bring this target into view"],
 		noanswer: ["warn", () => "No answer from Torn yet — this target waits for it"],
 		late: ["ok", (a, i) => i.ok ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
+		closed: ["ok", () => "Closed another target's item list"],
 		moved: ["warn", () => "This target moved on — click again"],
 		docked: ["ok", () => "Bar back at the top — nothing pressed, click again"],
 		"other-tab": ["warn", () => "Another tab is pressing — click again"],
@@ -1466,6 +1469,18 @@
 			// A parked step's page needs another click than its button showed (its row drawn again with the item still chosen,
 			// a picker closed, a slot cleared): nothing is clicked, and its button then shows the right one.
 			if (shown && step !== shown) return "moved";
+			// Another row's item list is open (Torn keeps each row's list open until a pick or a click outside it, and RR keeps
+			// its presses' mouse-ups from Torn): a parked step's button, the member's own click, or a target that left the queue
+			// can leave one, and with two open nothing could be chosen. This press's one click is that list's own close button
+			// (Torn's "Close item selector", for screen readers), the first open list in the page; the next press goes on. No
+			// miss: the page is as Torn left it.
+			if (step === "open" ? openSlots() > 0 : step === "choose" && openSlots() > 1) {
+				// (Torn can draw a list a moment after its slot opens.)
+				const close = await waitFor(() => qa(document, `${sel("itemSelector")} button`).find((b) => text(b) === "Close item selector"), 1500);
+				if (!close?.isConnected) return mismatch("another target's items");
+				close.click(); // closes Torn's item list: this press's one click, not a game action
+				return "closed";
+			}
 			if (step === "open") {
 				// Checked with no wait before the click: the same row, with its slot.
 				if (live() !== row || !slotOf(row)) return mismatch();
@@ -2227,8 +2242,8 @@
 		.rrc .rrc-order .rrc-trigger__value { max-width: none; }
 		.rrc .rrc-order .rrc-pop__row { grid-template-columns: minmax(0, 1fr) 14px; }
 		.rrc .rrc-order__icon { display: none; }
-		/* The main button: a fixed width, so it never moves or resizes between presses (its longest everyday step, "Open
-		   items · Windproof Lighter", fits); what it does, then where, beneath. */
+		/* The main button: a fixed width, so it never moves or resizes between presses (its longest everyday label, "Ignite
+		   with Windproof Lighter", fits); the crime action, then the press dots and where, beneath. */
 		.rrc .rrc-go { width: 232px; height: 44px; justify-content: flex-start; padding: 0 12px; font-size: 13px; font-weight: 800; }
 		.rrc .rrc-go__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; text-align: left; }
 		.rrc :is(.rrc-go__verb, .rrc-go__meta) { overflow: hidden; text-overflow: ellipsis; }
@@ -2412,27 +2427,28 @@
 		strayAt(go) { if (go) this.stray = { rect: go.getBoundingClientRect(), until: monoNow() + STRAY_MS }; },
 		// Presses landing where the main button was just before the bar moved (the member's mouse held still as the bar went to
 		// its sticky top), in the STRAY_MS after it moved or was last pressed: stopped in the capture phase before Torn's page
-		// sees them (pointer down and up, mouse down and up, click), and the mouse-down is a press of the main button. Each
-		// one keeps the spot the bar's a while longer. A press on the button itself, or in the settings sheet, is not one.
+		// sees them (pointer down and up, mouse down and up, click, and a double, middle or right click's events), and the
+		// mouse-down is a press of the main button. Each one keeps the spot the bar's a while longer. A press on any of RR's own
+		// parts (the bar and its pop-overs, the settings sheet, the pills and the recipe pop-up) is never one.
 		catchStrays() {
 			let caught = false, pointer = false;
 			const at = (e) => {
 				const z = this.stray, r = z?.rect;
-				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc-go, .rrc-overlay") &&
+				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc") &&
 					e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
 			};
-			for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) window.addEventListener(type, (e) => {
+			for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "dblclick", "contextmenu"]) window.addEventListener(type, (e) => {
 				if (!e.isTrusted) return;
 				if (type === "pointerdown") { pointer = true; caught = at(e); }
 				else if (type === "mousedown" && !pointer) caught = at(e); // where there are no pointer events
 				// A release or click landing there is the bar's too: the press that moved the bar ends where its button was.
 				if (!caught && (type.endsWith("down") || !at(e))) return;
 				e.stopImmediatePropagation();
-				if (type === "click") caught = false;
+				if (type === "click" || type === "auxclick") caught = false;
 				if (type === "pointerdown") return; // not cancelled, so its mouse-down still comes
 				e.preventDefault();
 				if (type !== "mousedown" || e.button !== 0) return;
-				this.stray.until = monoNow() + STRAY_MS;
+				if (this.stray) this.stray.until = monoNow() + STRAY_MS; // (a redraw may have dropped it since the pointer went down)
 				const go = this.box && q(this.box, ".rrc-go");
 				if (go && !go.disabled) safe("press", () => this.press(go));
 			}, true);
@@ -2708,10 +2724,10 @@
 			this.barTop = this.box.getBoundingClientRect().top;
 			if (docks) return void Runner.record(a, "docked");
 			// Pressed with a key, "Open items" lets Torn focus its first item once its picker is drawn, and two frames after
-			// "Choose" Torn focuses the row's item slot: either way the member's next key would work Torn's page by hand. The
-			// focus comes back to this button after Torn has moved it.
+			// "Choose" (or closing another target's list) Torn focuses that row's item slot: either way the member's next key
+			// would work Torn's page by hand. The focus comes back to this button after Torn has moved it.
 			const back = key && "#rrc-bar " + (go ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
-			const moved = { opened: sel("itemSelector"), chosen: sel("itemButton") };
+			const moved = { opened: sel("itemSelector"), chosen: sel("itemButton"), closed: sel("itemButton") };
 			void Runner.click(a, go ? null : b.dataset.step).then((r) => back && moved[r] &&
 				waitFor(() => document.activeElement?.closest?.(moved[r]), 1500).then(() => q(document, back)?.focus()));
 		},
