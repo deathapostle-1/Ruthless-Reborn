@@ -1059,7 +1059,7 @@
 					// The member's own evidence item is planted (Torn chooses which: the one it asks for), so it is checked like any step's.
 					const evidence = steps.find((s) => s.kind === "evidence");
 					if (evidence && stock(materials.get(evidence.resourceId).tornId) < 1) return skip(out(evidence));
-					return act(1, "plant", plant.crimeID, plant.nerve, "Plant evidence");
+					return act(1, "plant", plant.crimeID, plant.nerve, "Plant " + (evidence?.item || "evidence"));
 				}
 				// The log against the recipe: each successful Place, Ignite, Stoke or Dampen must be the next step, with its
 				// item. The Ledger's evidence step is Torn's Plant, above.
@@ -1188,20 +1188,32 @@
 		wakeAt = monoNow() + ms;
 		wakeTimer = setTimeout(() => { wakeTimer = 0; Panel.refresh(); }, ms);
 	};
-	// The member's nerve for planning. Torn's replies carry no nerve and its sidebar catches up on its own time, so the
-	// nerve of replies logged since the bar last changed, in the last NERVE_LAG_MS, is taken off the bar's value (never
-	// added). The bar's change is dated to the look before it was seen, so a reply logged between counts (one logged in
-	// the same millisecond counts too: the safe side).
+	// The member's nerve for planning. Torn's replies carry no nerve and its sidebar catches up on its own time, so a
+	// running count of nerve the bar does not show yet is taken off its value (never added): each reply this page logs
+	// adds its nerve, each drop of the bar's value takes as much off, oldest first, and each counts NERVE_LAG_MS at most.
+	// A drop with no reply to take off waits for one as long (the bar can show a press before its reply comes).
 	const NERVE_LAG_MS = 3000;
-	let bar = null; // { current, since, looked }
+	let barSeen = null, unshown = []; // the bar's last value; [{ n, at }]: n > 0 a reply's nerve, n < 0 a drop with no reply yet
+	const settleNerve = (n) => {
+		for (const x of unshown) {
+			if (!n) break;
+			if (Math.sign(x.n) === Math.sign(n)) continue;
+			const take = Math.sign(n) * Math.min(Math.abs(n), Math.abs(x.n));
+			x.n += take;
+			n -= take;
+		}
+		unshown = unshown.filter((x) => x.n);
+		if (n) unshown.push({ n, at: monoNow() });
+	};
+	TornData.on("attempt", ({ entry }) => { if (NERVE[entry.crimeID]) settleNerve(NERVE[entry.crimeID]); });
 	function nerveNow() {
-		const read = readNerve(), now = Date.now();
-		if (!read) { bar = null; return null; }
-		if (bar?.current !== read.current) bar = { current: read.current, since: bar ? bar.looked : now };
-		bar.looked = now;
-		let spent = 0;
-		for (const subID of TornData.targets.keys()) for (const e of ActionLog.get(subID)) if (e.at >= bar.since && now - e.at < NERVE_LAG_MS) spent += NERVE[e.crimeID] || 0;
-		return { current: Math.max(0, read.current - spent), max: read.max };
+		const read = readNerve(), now = monoNow();
+		if (!read) { barSeen = null; return null; }
+		if (barSeen === null) unshown = []; // replies before the bar could be read are in its first value
+		unshown = unshown.filter((x) => now - x.at >= 0 && now - x.at < NERVE_LAG_MS);
+		if (barSeen !== null && read.current < barSeen) settleNerve(read.current - barSeen);
+		barSeen = read.current;
+		return { current: Math.max(0, read.current - unshown.reduce((s, x) => s + Math.max(0, x.n), 0)), max: read.max };
 	}
 	function planNow() {
 		const none = (data) => ({ queue: [], parked: [], burning: [], left: [], waiting: [], fresh: [], data, goal: goal(),
@@ -1209,7 +1221,12 @@
 		if (!listSeen) return none("no-list");
 		if (TornData.empty) return none("no-targets");
 		const p = Arson.plan({ targets: TornData.targets, log: ActionLog, recipes: Recipes.byName, materials: Materials.byId, items: TornData.items,
-			order: order(), goal: goal(), minPpn: minPpn(), nerve: nerveNow(), now: Date.now() });
+			order: order(), goal: goal(), minPpn: minPpn(), nerve: nerveNow(), drawn: new Set(drawnRows().keys()), now: Date.now() });
+		// The target whose item list the last press opened stays first while that list is open: Torn keeps each row's list
+		// open until a pick (or a click outside it, which RR's presses keep from Torn), and with another target's opened
+		// beside it neither could be chosen from.
+		const opened = Runner.opened && rowOf(Runner.opened.subID), keep = opened && expanded(opened) ? p.queue.findIndex((x) => x.subID === Runner.opened.subID) : -1;
+		if (keep > 0) p.queue.unshift(...p.queue.splice(keep, 1));
 		// Seen here with nothing placed: noted once in its log, as its Inquire would be, so its own Places from now on are
 		// counted (Torn then offers Ignite) and not taken for ones made elsewhere. Never a reply: a pending note still waits.
 		for (const subID of p.fresh) ActionLog.add(subID, "fresh", { crimeID: null, itemID: null, at: Date.now(), result: "fresh", damage: null });
@@ -1273,19 +1290,24 @@
 	}
 	function rowOf(subID) { return drawnRows().get(subID) || null; }
 	// Brings a target's row into the page and into view below the pinned bar. A row Torn has not drawn is scrolled to
-	// first, at its place down Torn's list. Scrolling is neither a click nor a game action.
+	// first, at its place down Torn's list. Scrolling is neither a click nor a game action. Every scroll is instant and
+	// never takes the page above the bar's docked place (Panel.dock), so the bar and its button stay where they are.
 	async function bringRow(subID) {
 		if (!rowOf(subID)) {
 			const list = q(document, `.arson-root ${sel("virtualList")}`), index = [...TornData.targets.keys()].indexOf(subID);
 			if (!list || index < 0) return null;
-			window.scrollTo(0, list.getBoundingClientRect().top + window.scrollY + index * ROW_PX - window.innerHeight / 2);
+			window.scrollTo({ top: list.getBoundingClientRect().top + window.scrollY + index * ROW_PX - window.innerHeight / 2, behavior: "instant" });
+			Panel.dock(false);
 			if (!(await waitFor(() => rowOf(subID), 1500))) return null;
 		}
 		const row = rowOf(subID);
 		row.style.scrollMarginTop = (Panel.box?.offsetHeight || 0) + 8 + "px";
 		// Scrolled only when not fully in view below the pinned bar: every scroll makes Torn draw its list again.
 		const r = row.getBoundingClientRect();
-		if (r.top < (Panel.box?.getBoundingClientRect().bottom || 0) + 8 || r.bottom > window.innerHeight) row.scrollIntoView({ block: "center" });
+		if (r.top < (Panel.box?.getBoundingClientRect().bottom || 0) + 8 || r.bottom > window.innerHeight) {
+			row.scrollIntoView({ block: "center", behavior: "instant" });
+			Panel.dock(false);
+		}
 		return rowOf(subID);
 	}
 	// A row's item slot, and whether Torn's item picker is open for it (Torn draws the picker itself outside the row).
@@ -1349,6 +1371,7 @@
 		noanswer: ["warn", () => "No answer from Torn yet — this target waits for it"],
 		late: ["ok", (a, i) => i.ok ? "Torn answered late — counted, no press" : "Torn answered late — failed, no press. Click to retry"],
 		moved: ["warn", () => "This target moved on — click again"],
+		docked: ["ok", () => "Bar back at the top — nothing pressed, click again"],
 		"other-tab": ["warn", () => "Another tab is pressing — click again"],
 		skipped: ["warn", () => "Target gone, click again"],
 		error: ["bad", () => "Something went wrong — see Copy log"],
@@ -1359,12 +1382,14 @@
 	const pressLock = (fn) => navigator.locks?.request ? navigator.locks.request("rr-crimes-press", { ifAvailable: true }, (lock) => (lock ? fn() : "other-tab")) : fn();
 
 	const Runner = {
-		// opened: the action (target and log state) whose picker the last press opened, while no other press came since.
+		// opened: { subID, sig }, the action (target and log state) whose picker the last press opened, while no other press
+		// came since.
 		busy: false, subID: null, wait: null, opened: null,
 		// One member press in, at most one click on Torn's page out (and so at most one game action), and only on exactly
-		// the target, item and action the panel promised, and only the click its button showed (shown: the step it was
-		// drawn with; a direct call takes the page as it is now).
-		async click(a, shown = stepOf(a)) {
+		// the target and crime action the panel promised (the main button names that action, so a press makes whichever of
+		// its clicks the page needs now: open the items, choose, or Torn's button). shown: a parked step's button names its
+		// click, so its press makes only that one.
+		async click(a, shown = null) {
 			if (this.busy) return this.record(a, "busy");
 			this.busy = true;
 			this.subID = a.subID;
@@ -1381,12 +1406,11 @@
 					a = now;
 					return this.run(a, info, sig(a), shown);
 				};
-				// Only a press on Torn's button (a game action) waits for the member's other tabs: opening the picker and choosing
-				// the item check the page again before their click.
-				result = await (shown === "press" ? pressLock(go) : go());
+				// One press at a time across the member's tabs (which click it makes is known only once its row is drawn).
+				result = await pressLock(go);
 			} catch (e) { console.warn("[RR Crimes] click:", e); info.error = String(e?.message || e); result = "error"; }
 			finally { this.busy = false; this.subID = null; }
-			this.opened = result === "opened" ? a.subID + ":" + sig(a) : null;
+			this.opened = result === "opened" ? { subID: a.subID, sig: sig(a) } : null;
 			return this.record(a, result, info);
 		},
 		record(a, result, info = {}) {
@@ -1438,10 +1462,10 @@
 			const step = stepOf(a, row);
 			// The picker this action's last press opened is closed again: noted as a miss, so a picker that keeps closing
 			// leaves the target to the member rather than asking for "Open items" for ever.
-			if (step === "open" && this.opened === a.subID + ":" + planned) miss("opened", "Torn's item picker keeps closing — finish by hand");
-			// The page needs another click than the one the button showed (its row drawn again with the item still chosen, a
-			// picker closed, a slot cleared): nothing is clicked, and the bar then shows the right one.
-			if (step !== shown) return "moved";
+			if (step === "open" && this.opened?.subID === a.subID && this.opened.sig === planned) miss("opened", "Torn's item picker keeps closing — finish by hand");
+			// A parked step's page needs another click than its button showed (its row drawn again with the item still chosen,
+			// a picker closed, a slot cleared): nothing is clicked, and its button then shows the right one.
+			if (shown && step !== shown) return "moved";
 			if (step === "open") {
 				// Checked with no wait before the click: the same row, with its slot.
 				if (live() !== row || !slotOf(row)) return mismatch();
@@ -1852,6 +1876,7 @@
 	// [setting, its name in the menus, its short name on the bar's one line].
 	const ORDERS = [["stage", "Collect first", "Collect first"], ["profit", "Most profit first", "Most profit"], ["list", "Top to bottom", "Top down"]];
 	const FLASH_MS = 4000; // a press's problem shows in the main button's second line this long
+	const STRAY_MS = 1000; // a press landing where the main button was is the bar's this long after it moved or was pressed
 	const order = () => { const o = storeGet(ORDER_STORAGE); return ORDERS.some(([v]) => v === o) ? o : "stage"; };
 	// The goal (Profit until set) and Min PPN (profit per nerve to start a job in Profit: $5,000 until set to a number of 0 or more).
 	const goal = () => (storeGet(GOAL_STORAGE) === "merits" ? "merits" : "profit");
@@ -2208,6 +2233,10 @@
 		.rrc .rrc-go__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; text-align: left; }
 		.rrc :is(.rrc-go__verb, .rrc-go__meta) { overflow: hidden; text-overflow: ellipsis; }
 		.rrc .rrc-go__meta { font-size: 11px; font-weight: 600; opacity: .85; }
+		/* An item step's three presses (open the items, choose, Torn's button) as three dots under the label, one filled per press. */
+		.rrc .rrc-dots { display: inline-flex; gap: 3px; margin-right: 6px; vertical-align: 1px; }
+		.rrc .rrc-dot { width: 6px; height: 6px; border: 1px solid currentColor; border-radius: 50%; }
+		.rrc .rrc-dot--on { background: currentColor; }
 		/* A press's problem in the button's second line for a few seconds, up to two lines, with a warn edge: nothing else is
 		   covered and nothing moves. */
 		.rrc .rrc-go .rrc-flash { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; line-height: 1.15; font-weight: 700; opacity: 1; }
@@ -2287,9 +2316,11 @@
 
 	const Panel = {
 		// open: which list's pop-over is open ("park", "hand" or "left"), or false. flash: a press's problem shown in the main
-		// button's second line ({ text, tone }) until FLASH_MS after it, or null.
+		// button's second line ({ text, tone }) until FLASH_MS after it, or null. docked: the bar was docked once Torn drew its
+		// list on this page; barTop: the bar's top as the member's last press (or that dock) left it. stray: where the main
+		// button was ({ rect, until }) while a press landing there is the bar's.
 		box: null, sheet: null, plan: null, aim: null, html: "", last: "", tone: "", note: "", open: false, orderOpen: false, frame: 0, clickOwed: false,
-		flash: null, flashTimer: 0,
+		flash: null, flashTimer: 0, docked: false, barTop: null, stray: null,
 		// Torn's changes and replies redraw the bar once per frame, however many come in it (a hidden tab draws when shown).
 		refresh() { if (booted && !this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; safe("panel", () => this.draw()); }); },
 		// At once: the member's own actions and each press's result, so the bar already shows the next step.
@@ -2310,7 +2341,7 @@
 			if (this.open && !(plan && this.lists(plan)[this.open]?.length)) this.open = false;
 			if (!crime) {
 				this.box?.remove();
-				Object.assign(this, { plan: null, box: null, html: "" });
+				Object.assign(this, { plan: null, box: null, html: "", docked: false, barTop: null, stray: null });
 			} else {
 				const box = this.mount(root);
 				const html = pass ? this.body(a, plan) : this.gated();
@@ -2334,6 +2365,9 @@
 					if (keep) q(box, keep)?.focus();
 				}
 				box.toggleAttribute("data-pop-open", this.orderOpen || !!this.open); // an open menu over Torn's list
+				// Once Torn draws its list, the page scrolls once so the bar sits at its sticky top: from then on only Torn's list
+				// moves under it, and the button stays under the member's mouse.
+				if (pass && !this.docked && q(root, ".virtual-item")) { this.docked = true; this.dock(); this.barTop = box.getBoundingClientRect().top; }
 			}
 			// On Torn's own row element (its colour is on it), while Torn draws the row.
 			const row = a && rowOf(a.subID);
@@ -2358,6 +2392,50 @@
 			Object.assign(this, { last: text, tone, flash: problem ? { text, tone } : null });
 			if (problem) this.flashTimer = setTimeout(() => { this.flash = null; this.refresh(); }, FLASH_MS);
 			this.drawNow();
+		},
+		// How far the page must scroll for the bar to sit at its sticky top: 0 when it does, or when the page goes no further
+		// down (a list too short to scroll it there).
+		dockBy() {
+			const top = this.box?.isConnected ? this.box.getBoundingClientRect().top : 0, s = document.scrollingElement || document.documentElement;
+			return Math.abs(top) < 1 || (top > 0 && s.scrollTop >= s.scrollHeight - s.clientHeight - 1) ? 0 : top;
+		},
+		// Puts the bar at its sticky top, at once; true if it had to move. Moved for a press (mark), a press landing where the
+		// main button was is the bar's a while. The runner's own scrolls only put it back in the same moment (no mark).
+		dock(mark = true) {
+			const dy = this.dockBy();
+			if (!dy) return false;
+			if (mark) this.strayAt(q(this.box, ".rrc-go"));
+			window.scrollBy({ top: dy, behavior: "instant" });
+			return true;
+		},
+		// Where the main button is now: a press landing there in the next STRAY_MS, once the button has moved, is the bar's.
+		strayAt(go) { if (go) this.stray = { rect: go.getBoundingClientRect(), until: monoNow() + STRAY_MS }; },
+		// Presses landing where the main button was just before the bar moved (the member's mouse held still as the bar went to
+		// its sticky top), in the STRAY_MS after it moved or was last pressed: stopped in the capture phase before Torn's page
+		// sees them (pointer down and up, mouse down and up, click), and the mouse-down is a press of the main button. Each
+		// one keeps the spot the bar's a while longer. A press on the button itself, or in the settings sheet, is not one.
+		catchStrays() {
+			let caught = false, pointer = false;
+			const at = (e) => {
+				const z = this.stray, r = z?.rect;
+				return !!r && monoNow() < z.until && !e.target?.closest?.(".rrc-go, .rrc-overlay") &&
+					e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+			};
+			for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) window.addEventListener(type, (e) => {
+				if (!e.isTrusted) return;
+				if (type === "pointerdown") { pointer = true; caught = at(e); }
+				else if (type === "mousedown" && !pointer) caught = at(e); // where there are no pointer events
+				// A release or click landing there is the bar's too: the press that moved the bar ends where its button was.
+				if (!caught && (type.endsWith("down") || !at(e))) return;
+				e.stopImmediatePropagation();
+				if (type === "click") caught = false;
+				if (type === "pointerdown") return; // not cancelled, so its mouse-down still comes
+				e.preventDefault();
+				if (type !== "mousedown" || e.button !== 0) return;
+				this.stray.until = monoNow() + STRAY_MS;
+				const go = this.box && q(this.box, ".rrc-go");
+				if (go && !go.disabled) safe("press", () => this.press(go));
+			}, true);
 		},
 		// The result line in an open sheet, written directly (a busy press changes nothing else).
 		line(text = this.last, tone = this.tone) {
@@ -2391,6 +2469,7 @@
 					const b = e.target.closest?.(".rrc-go, .rrc-park");
 					if (b && e.isTrusted && e.button === 0 && !b.disabled) {
 						e.preventDefault();
+						if (b.matches(".rrc-go")) this.strayAt(b); // where the member's mouse is, should the bar move
 						// Only this press's own mouse-up, and its own click (onClick), are the bar's: the member's next pointer press
 						// anywhere ends both, as a mouse-up or click that never reaches the page (released over a disabled button or
 						// outside the window, or the button redrawn under it) would otherwise wait for the next one.
@@ -2500,18 +2579,20 @@
 				`<div class="rrc-pop" id="rrc-order-pop" role="radiogroup" aria-labelledby="rrc-order-label"${this.orderOpen ? "" : " hidden"}>${ORDERS.map(([v, label]) =>
 					`<label class="rrc-pop__row"><input type="radio" name="rrc-order" value="${v}"${v === o ? " checked" : ""}><span class="rrc-pop__text">` +
 					`<span class="rrc-pop__name">${label}</span></span>${icon("check", 14, "rrc-pop__check")}</label>`).join("")}</div></div>`;
-			// The main button says what its next press does on the page as it is: open the item picker, choose the item, or
-			// the action itself (the only press that costs nerve); where, beneath.
-			const step = a && stepOf(a), retry = a?.retry ? "Retry: " : "";
-			const verb = !a ? "" : step === "open" ? `${retry}Open items · ${a.item}` : step === "choose" ? `${retry}Choose ${a.item}` : a.verb;
-			const meta = a ? [t.building, a.sub, step === "press" ? a.nerve + " nerve" : ""].filter(Boolean).join(" · ") : "";
+			// The main button names the crime action ("Place Kerosene"), the same for each press it takes: an item step is
+			// three (open the items, choose, Torn's button: the only one that costs nerve), with three dots under the label that
+			// fill one per press (data-step: which click the next press makes on the page as it is). Where, beneath.
+			const step = a && stepOf(a), verb = a ? a.verb : "", pressed = { open: 0, choose: 1, press: 2 }[step];
+			const meta = a ? [t.building, a.sub, a.nerve + " nerve"].filter(Boolean).join(" · ") : "";
+			const dots = a?.item ? `<span class="rrc-dots" role="img" aria-label="Press ${pressed + 1} of 3">${[0, 1, 2].map((i) =>
+				`<span class="rrc-dot${i < pressed ? " rrc-dot--on" : ""}"></span>`).join("")}</span>` : "";
 			// A press's problem shows a while: on a desktop in the button's second line (the first still says what the next press
 			// does; the Target readout names where), on a phone on a line of its own in the bar, the button keeping where (its
 			// Target readout is hidden there). A label too long for the button's fixed width is whole on hover.
 			const f = this.flash, tone = f ? ` data-tone="${f.tone}"` : "";
-			const sub = (text) => `<span class="rrc-go__meta">${esc(text)}</span>` + (f ? `<span class="rrc-go__meta rrc-flash" data-tone="${f.tone}">${icon("warn", 12)}${esc(f.text)}</span>` : "");
+			const sub = (text, lead = "") => `<span class="rrc-go__meta">${lead}${esc(text)}</span>` + (f ? `<span class="rrc-go__meta rrc-flash" data-tone="${f.tone}">${icon("warn", 12)}${esc(f.text)}</span>` : "");
 			const go = a ? `<button type="button" class="rrc-btn rrc-btn--primary rrc-go" data-step="${step}" title="${esc([verb, meta].filter(Boolean).join(" · "))}"${tone}>` +
-				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span>${sub(meta)}</span></button>` :
+				`<span class="rrc-go__text"><span class="rrc-go__verb">${esc(verb)}</span>${sub(meta, dots)}</span></button>` :
 				`<button type="button" class="rrc-btn rrc-btn--primary rrc-go" disabled${tone}><span class="rrc-go__text"><span class="rrc-go__verb">Waiting</span>${sub("Nothing to click right now")}</span></button>`;
 			return `<section class="rrc-bar rrc-bar--live${shown.length > 1 ? " rrc-bar--lists" : ""}" aria-label="RR Crimes" data-readouts="some">${BRAND}<div class="rrc-info">${readouts}${more}</div>` +
 				`<div class="rrc-controls">${picker}${go}${GEAR}</div>${f ? `<p class="rrc-flashline" data-tone="${f.tone}" aria-hidden="true">${icon("warn", 14)}<span>${esc(f.text)}</span></p>` : ""}` +
@@ -2615,17 +2696,24 @@
 		},
 		// One member press on the main button or a parked step's (b): at most one click on Torn's page.
 		press(b, key = false) {
-			const a = this.actionOf(b), shown = b.dataset.step; // as drawn when pressed
+			const a = this.actionOf(b); // as drawn when pressed
 			if (!a) return;
 			// The Order menu closes first, and the main button's press closes an open list's pop-over (it hangs over
 			// Torn's list); a parked step's press keeps it open for that step's next press.
 			const go = b.matches(".rrc-go");
 			if (this.orderOpen || (go && this.open)) { Object.assign(this, { orderOpen: false, open: go ? false : this.open }); this.drawNow(); }
-			// Pressed with a key, "Open items" lets Torn focus its first item once its picker is drawn, where the member's next
-			// key would choose it: the focus comes back to this button after Torn has moved it.
+			// The bar moved since the member's last press (they scrolled up) and is away from its sticky top: this press only
+			// puts it back, with no click on Torn. (A page that only grew, its bar where it was, is pressed as it is.)
+			const top = this.box.getBoundingClientRect().top, docks = (this.barTop === null || Math.abs(top - this.barTop) >= 1) && this.dock();
+			this.barTop = this.box.getBoundingClientRect().top;
+			if (docks) return void Runner.record(a, "docked");
+			// Pressed with a key, "Open items" lets Torn focus its first item once its picker is drawn, and two frames after
+			// "Choose" Torn focuses the row's item slot: either way the member's next key would work Torn's page by hand. The
+			// focus comes back to this button after Torn has moved it.
 			const back = key && "#rrc-bar " + (go ? ".rrc-go" : `.rrc-park[data-i="${b.dataset.i}"]`);
-			void Runner.click(a, shown).then((r) => back && r === "opened" &&
-				waitFor(() => document.activeElement?.closest?.(sel("itemSelector")), 1500).then(() => q(document, back)?.focus()));
+			const moved = { opened: sel("itemSelector"), chosen: sel("itemButton") };
+			void Runner.click(a, go ? null : b.dataset.step).then((r) => back && moved[r] &&
+				waitFor(() => document.activeElement?.closest?.(moved[r]), 1500).then(() => q(document, back)?.focus()));
 		},
 		// The action a bar button presses: the main button the queue's first, a parked step's button its own.
 		actionOf(b) {
@@ -2716,6 +2804,7 @@
 			// Back on this tab: another tab may have moved targets on meanwhile (the action log is shared).
 			document.addEventListener("visibilitychange", () => safe("visible", () => { if (document.visibilityState === "visible") Panel.drawNow(); }));
 			addEventListener("resize", () => Panel.refresh(), { passive: true }); // Torn's row pictures change size with the page
+			Panel.catchStrays();
 			Panel.refresh();
 			void loadApiKey().catch(() => {}).then(() => { apiKeyLoaded = true; Panel.refresh(); return Gate.refresh(); });
 		};
